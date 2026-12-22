@@ -1,3 +1,4 @@
+import { suggestionsByType } from "./lessons";
 import type { Options } from "./model";
 import { judging, modes, methods } from "./model";
 import originals from "./originals.json";
@@ -119,6 +120,7 @@ const focuses = [
 export function preset(kind = 0): Options {
   const long = kind === 4 || kind === 5;
   const chosen =
+    suggestionsByType[kind] ||
     originals[kind] ||
     prompts
       .filter(
@@ -177,6 +179,11 @@ export function preset(kind = 0): Options {
     start: "",
     bonus: 0,
     reward: 100,
+    policy: "자율형",
+    format: "직접 설정",
+    approveNotes: false,
+    goal: 0,
+    blend: false,
     anonymous: true,
   };
 }

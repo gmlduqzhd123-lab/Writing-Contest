@@ -4,6 +4,14 @@ export type Student = {
   name: string;
   pin: string;
   absent: boolean;
+  session?: string;
+  seen?: number;
+  device?: string;
+  help?: string;
+  message?: string;
+  observed?: string;
+  consent?: boolean;
+  bio?: string;
 };
 export type Work = {
   id: string;
@@ -23,6 +31,12 @@ export type Work = {
   paper?: boolean;
   feedback?: string;
   version?: number;
+  photos?: string[];
+  plan?: string[];
+  drafts?: string[];
+  activity?: number;
+  applied?: string[];
+  quotes?: string[];
 };
 export type Review = {
   by: string;
@@ -33,6 +47,13 @@ export type Review = {
   hidden: boolean;
   invalid: boolean;
   points: number;
+  ref?: string;
+  locked?: boolean;
+  approved?: boolean;
+  history?: string[];
+  report?: string;
+  quote?: string;
+  improve?: string;
 };
 export type Options = {
   name: string;
@@ -56,9 +77,18 @@ export type Options = {
   reward: number;
   anonymous: boolean;
   blend?: boolean;
+  policy?: string;
+  approveNotes?: boolean;
+  format?: string;
+  goal?: number;
 };
 export type Contest = Options & {
   id: string;
+  checkpoint?: Contest;
+  scratch?: Record<string, { at: number; value: any }>;
+  canUndo?: boolean;
+  savedAt?: number;
+  classTotal?: number;
   stage: number;
   end: number;
   remaining: number;
@@ -73,6 +103,20 @@ export type Contest = Options & {
   counts?: number[];
   votes?: Record<string, string>;
   pick?: string;
+  closed?: boolean;
+  suspended?: boolean;
+  late?: string[];
+  extraTime?: Record<string, number>;
+  suspendedAt?: number;
+  round?: number;
+  finalists?: string[];
+  preliminary?: Review[];
+  sharedEdits?: Record<string, string>;
+  selectedEdit?: string;
+  featured?: string;
+  lesson?: string;
+  stored?: boolean;
+  awardsExtra?: Record<string, string>;
 };
 export type Room = {
   code: string;
@@ -87,6 +131,8 @@ export type Room = {
   templates: Options[];
   favorites: string[];
   uploads?: string[];
+  notice?: string;
+  period?: string;
 };
 export type Score = {
   work: string;
@@ -165,7 +211,11 @@ export function allocate(
   shuffle = <T>(a: T[]) => a,
 ) {
   const tasks: Record<string, string[]> = {};
-  const works = shuffle(c.works.filter((w) => w.approved));
+  const works = shuffle(
+    c.works.filter(
+      (w) => w.approved && (!c.finalists || c.finalists.includes(w.id)),
+    ),
+  );
   const judges =
     c.judging === judging[4]
       ? []
@@ -190,8 +240,29 @@ export function allocate(
     );
   return tasks;
 }
+export function allowedReview(c: Contest, v: Review) {
+  return !v.invalid && !v.hidden && (!c.approveNotes || v.approved);
+}
+export function timeLeft(c: Contest, id: string) {
+  return Math.max(
+    0,
+    (c.end ? Math.ceil((c.end - Date.now()) / 1000) : c.remaining) +
+      (c.extraTime?.[id] || 0),
+  );
+}
+export function limits(c: Contest, w: Partial<Work>, id: string) {
+  const issues: string[] = [];
+  if (!c.end && !c.late?.includes(id)) issues.push("타이머 정지 중");
+  else if (!timeLeft(c, id) && !c.late?.includes(id)) issues.push("시간 종료");
+  if (!w.paper && c.mode !== modes[2] && !(w.picture && !w.body)) {
+    const m = units(w.body || "");
+    if (m.chars < c.words) issues.push(c.words - m.chars + "자 부족");
+    if (m.lines < c.sentences) issues.push(c.sentences - m.lines + "문장 부족");
+  }
+  return issues;
+}
 export function grade(c: Contest): Score[] {
-  const teacherOnly = c.judging === judging[4];
+  const teacherOnly = c.judging === judging[4] || c.format === "감상 중심";
   const weight = teacherOnly
     ? 0
     : c.judging === judging[1]
@@ -202,10 +273,23 @@ export function grade(c: Contest): Score[] {
   const results = c.works
     .filter((w) => w.approved)
     .map((w) => {
-      const expected = Object.keys(c.tasks).filter(
-        (id) => id !== w.author && c.tasks[id].includes(w.id),
+      const prior =
+        c.finalists && !c.finalists.includes(w.id) ? c.preliminary : undefined;
+      const tasks = prior
+        ? Object.fromEntries(
+            prior
+              .filter((x) => x.work === w.id && !x.invalid)
+              .map((v) => [v.by, [w.id]]),
+          )
+        : c.tasks;
+      const expected = Object.keys(tasks).filter(
+        (id) => id !== w.author && tasks[id].includes(w.id),
       );
-      const valid = c.reviews.filter((r) => r.work === w.id && !r.invalid);
+      const valid = (
+        prior
+          ? [...prior, ...c.reviews.filter((x) => x.by === "teacher")]
+          : c.reviews
+      ).filter((r) => r.work === w.id && !r.invalid);
       const peers = valid.filter((r) => expected.includes(r.by));
       const master = valid.find((r) => r.by === "teacher");
       const pts = sum(peers.map((r) => r.points)),
@@ -235,11 +319,18 @@ export function grade(c: Contest): Score[] {
           (!master && weight < 100 ? 1 : 0),
       };
     })
-    .sort((a, b) => b.percent - a.percent);
+    .sort(
+      (a, b) =>
+        Number(!!c.finalists?.includes(b.work)) -
+          Number(!!c.finalists?.includes(a.work)) || b.percent - a.percent,
+    );
   results.forEach(
     (r, i) =>
       (r.rank =
-        i && r.percent === results[i - 1].percent
+        i &&
+        c.finalists?.includes(r.work) ===
+          c.finalists?.includes(results[i - 1].work) &&
+        r.percent === results[i - 1].percent
           ? results[i - 1].rank
           : i + 1),
   );
@@ -248,7 +339,9 @@ export function grade(c: Contest): Score[] {
 export function suggestions(c: Contest) {
   return Object.fromEntries(
     grade(c)
-      .filter((x) => x.rank <= 10)
+      .filter(
+        (x) => x.rank <= 10 && (!c.finalists || c.finalists.includes(x.work)),
+      )
       .map((x) => [
         x.work,
         awards[x.rank === 1 ? 0 : x.rank <= 3 ? 1 : x.rank <= 6 ? 2 : 3],

@@ -1,6 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomInt } from "node:crypto";
-import { change, get, hash, password, sign, verify } from "../../lib/store";
+import { divide, diffParts, type Parts } from "../../lib/parts";
+import {
+  change,
+  get,
+  hash,
+  password,
+  sign,
+  verify,
+  revision,
+  snapshot,
+} from "../../lib/store";
 import {
   uid,
   check,
@@ -16,7 +26,12 @@ import { z } from "zod";
 import sharp from "sharp";
 function launch(r: Room) {
   for (const c of r.contests)
-    if (c.stage === 0 && c.start && Date.parse(c.start) <= Date.now()) {
+    if (
+      !c.suspended &&
+      c.stage === 0 &&
+      c.start &&
+      Date.parse(c.start) <= Date.now()
+    ) {
       c.stage = 1;
       c.end = Date.parse(c.start) + c.minutes * 60000;
       c.start = "";
@@ -52,7 +67,12 @@ function allow(r: Room, s: any) {
       (!s.room
         ? r.owner === s.teacher
         : r.code === s.room &&
-          r.roster.some((x) => x.id === s.id && hash(x.pin) === s.proof)),
+          r.roster.some(
+            (x) =>
+              x.id === s.id &&
+              hash(x.pin) === s.proof &&
+              (x.session || "") === (s.device || ""),
+          )),
     "입장 권한이 없습니다.",
   );
   if (s.room)
@@ -66,6 +86,57 @@ async function account(id: string) {
   const user = await get("account_" + id);
   check(user, "다시 로그인해 주세요.");
   return { teacher: true, name: user.name, rooms: user.rooms };
+}
+const keyOf = (code: string) => "class_" + code;
+const lastSeen = new Map<string, { tag: string; now: Parts }>();
+// The event contains only a revision number. Every content request checks the current session.
+export async function GET(req: NextRequest) {
+  const s = verify(req.cookies.get(cookie)?.value || "");
+  const code = s?.room || req.nextUrl.searchParams.get("watch");
+  if (!s || !/^[A-Z0-9]{6}$/.test(code || ""))
+    return new Response(null, { status: 403 });
+  const key = keyOf(code);
+  let rev: number;
+  try {
+    const start = await snapshot(key);
+    allow(start.value, s);
+    rev = start.rev;
+  } catch {
+    return new Response(null, { status: 403 });
+  }
+  let stopped = false;
+  return new Response(
+    new ReadableStream({
+      async start(ctrl) {
+        const push = () =>
+          ctrl.enqueue(new TextEncoder().encode("data: " + rev + "\n\n"));
+        try {
+          push();
+          for (let i = 0; i < 7 && !stopped && !req.signal.aborted; i++) {
+            await new Promise((ok) => setTimeout(ok, 4000));
+            if (stopped || req.signal.aborted) break;
+            const n = await revision(key);
+            if (n !== rev) {
+              rev = n;
+              push();
+            }
+          }
+        } catch {
+        } finally {
+          if (!stopped) ctrl.close();
+        }
+      },
+      cancel() {
+        stopped = true;
+      },
+    }),
+    {
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "private, no-store, no-transform",
+      },
+    },
+  );
 }
 export async function POST(req: NextRequest) {
   try {
@@ -114,9 +185,25 @@ export async function POST(req: NextRequest) {
       const r: Room = await get("class_" + code);
       const st = r?.roster.find((x) => x.pin === clean(b.pin, 8));
       check(st, "참가 코드와 개인 입장번호를 확인하세요.");
-      const token = { room: r.code, id: st.id, proof: hash(st.pin) };
-      allow(r, token);
-      return reply({ room: view(r, st.id), student: st.id }, 200, token);
+      const device = uid();
+      const token = { room: r.code, id: st.id, proof: hash(st.pin), device };
+      const updated = await change(keyOf(code), (room: Room) => {
+        const pupil = room.roster.find((x) => x.id === st.id);
+        check(
+          pupil && pupil.pin === st.pin && !pupil.absent && !room.archived,
+          "입장 상태를 확인하세요.",
+        );
+        pupil.session = device;
+        pupil.device = /iPad|iPhone|Mobile|Android/.test(
+          req.headers.get("user-agent") || "",
+        )
+          ? "모바일·태블릿"
+          : "PC";
+        pupil.seen = Date.now();
+        allow(room, token);
+        return room;
+      });
+      return reply({ room: view(updated, st.id), student: st.id }, 200, token);
     }
     if (["signup", "login", "google", "demo"].includes(a)) {
       let name = clean(b.name, 48).toLowerCase(),
@@ -187,7 +274,7 @@ export async function POST(req: NextRequest) {
       const copy = backupKey(room);
       if (a === "backup") {
         await change(copy, () => room);
-        return reply({ room });
+        return reply({ room: view(room, "teacher") });
       }
       const snap = await get(copy);
       allow(snap, s);
@@ -195,12 +282,22 @@ export async function POST(req: NextRequest) {
         allow(v, s);
         return {
           ...snap,
+          roster: snap.roster.map((st) => {
+            const active = v.roster.find((x) => x.id === st.id);
+            return {
+              ...st,
+              pin: active?.pin || st.pin,
+              session: uid(),
+              seen: 0,
+              consent: active?.consent === true,
+            };
+          }),
           uploads: Array.from(
             new Set([...(snap.uploads || []), ...(v.uploads || [])]),
           ),
         };
       });
-      return reply({ room: restored });
+      return reply({ room: view(restored, "teacher") });
     }
     if (a === "delete" && teacher) {
       const room: Room = await get(key);
@@ -228,6 +325,43 @@ export async function POST(req: NextRequest) {
       return reply(await account(teacher));
     }
     const display = (r: Room) => ({ room: view(r, id), student: s.id });
+    const packet = (room: Room, rev = 0) => {
+      const safe = view(room, id);
+      const now = divide(safe),
+        tag = hash(JSON.stringify(now)),
+        cacheKey = key + ":" + id + ":" + room.owner + ":" + (s.device || "");
+      const prev = lastSeen.get(cacheKey);
+      if (lastSeen.size > 42) lastSeen.clear();
+      lastSeen.set(cacheKey, { tag, now });
+      return reply(
+        prev && b.tag === prev.tag
+          ? { tag, rev, patch: diffParts(prev.now, now) }
+          : { tag, rev, room: safe, student: s.id },
+      );
+    };
+    if (a === "sync") {
+      let { rev, value: v } = await snapshot(key);
+      allow(v, s);
+      if (
+        v.contests.some(
+          (c) =>
+            c.stage === 0 &&
+            !c.suspended &&
+            c.start &&
+            Date.parse(c.start) <= Date.now(),
+        ) ||
+        (s.room &&
+          Date.now() - (v.roster.find((x) => x.id === id)?.seen || 0) > 75000)
+      ) {
+        v = await change(key, (room: Room) => {
+          allow(room, s);
+          if (s.room) room.roster.find((x) => x.id === id)!.seen = Date.now();
+          return launch(room);
+        });
+        rev = 0;
+      }
+      return packet(v, rev);
+    }
     if (["session", "read", "photo", "upload"].includes(a)) {
       let r: Room = await get(key);
       allow(r, s);
@@ -242,7 +376,15 @@ export async function POST(req: NextRequest) {
         });
       const data = display(r);
       if (a === "upload") {
-        check(s.id && r.contests.some((c) => c.id === b.cid && c.stage === 1));
+        check(
+          s.id &&
+            r.contests.some(
+              (c) =>
+                c.id === b.cid &&
+                !c.suspended &&
+                (c.stage === 1 || c.late?.includes(s.id)),
+            ),
+        );
         const photo = clean(b.photo, 1250000);
         check(
           /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo),
@@ -270,27 +412,42 @@ export async function POST(req: NextRequest) {
         return reply({ picture });
       }
       if (a === "photo") {
-        check(
-          data.room.contests.some((c) =>
-            c.works.some((w) => w.picture === b.picture && w.picture),
-          ),
-        );
         const img = await get("image_" + clean(b.picture, 20));
+        check(
+          (s.id && img?.owner === s.id) ||
+            data.room.contests.some((c) =>
+              c.works.some(
+                (w) =>
+                  (w.picture === b.picture && w.picture) ||
+                  w.photos?.includes(b.picture),
+              ),
+            ),
+        );
+
         check(img?.room === code);
         return reply({ photo: img.photo });
       }
       return reply(data);
     }
-    if (["draft", "submit"].includes(a) && b.picture) {
-      const img = await get("image_" + clean(b.picture, 20));
-      check(img && img.room === code && img.owner === s.id);
-    }
+    if (["draft", "submit"].includes(a))
+      for (const picture of new Set(
+        [
+          b.picture,
+          ...z
+            .array(z.string().length(20))
+            .max(4)
+            .parse(b.photos || []),
+        ].filter(Boolean),
+      )) {
+        const img = await get("image_" + clean(picture, 20));
+        check(img && img.room === code && img.owner === s.id);
+      }
     const r = await change(key, (v: Room) => {
       allow(v, s);
       mutate(launch(v), id, b);
       return v;
     });
-    return reply(display(r));
+    return b.tag ? packet(r) : reply(display(r));
   } catch (e: any) {
     if (e instanceof z.ZodError)
       return reply(

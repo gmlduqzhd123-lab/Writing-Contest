@@ -75,9 +75,20 @@ try {
   await shot(t, "class");
   code = await t.locator(".join strong").innerText();
   await click(t, "학급 관리");
-  const pins = (await t.locator(".item b").allInnerTexts()).map(
-    (s) => s.match(/\d{8}/)[0],
-  );
+  const pins = [];
+  assert(!(await t.locator(".item b").first().innerText()).match(/\d{8}/));
+  for (const item of await t.locator(".item").all()) {
+    await item.getByText("번호 확인").click();
+    pins.push((await item.locator("b").first().innerText()).match(/\d{8}/)[0]);
+    const resp = t.waitForResponse(
+      (r) =>
+        r.url().endsWith("/api") &&
+        r.request().postData()?.includes('"consent"'),
+    );
+    await item.getByRole("checkbox").click();
+    assert((await resp).ok());
+    await item.locator("input:checked").waitFor();
+  }
   const backup = await t.request.post(base + "/api", {
     data: { action: "backup", code },
   });
@@ -152,6 +163,10 @@ try {
     await p.getByRole("button", { name: /심사위원 활동/ }).click();
     await shot(p, "review" + i);
     for (let j = 0; j < 2; j++) {
+      if (
+        await p.getByRole("button", { name: "심사표", exact: true }).isVisible()
+      )
+        await click(p, "심사표");
       await p.locator(".marks").first().waitFor();
       for (const m of await p.locator(".marks").all())
         await m.locator("button").last().click();

@@ -1,0 +1,56 @@
+// Each row is versioned independently. Arrays retain submission order.
+export type Parts = Record<string, any>;
+export function divide(room: any): Parts {
+  const { contests, roster, ...meta } = room;
+  const m: Parts = {
+    room: {
+      ...meta,
+      contests: contests.map((x) => x.id),
+      roster: roster.map((x) => x.id),
+    },
+  };
+  roster.forEach((x) => (m["s:" + x.id] = x));
+  for (const { works, reviews, checkpoint, ...c } of contests) {
+    const p = c.id + ":";
+    if (checkpoint) m[p + "backup"] = checkpoint;
+    m[p + "c"] = { ...c, works: works.map((x) => x.id) };
+    works.forEach((w) => (m[p + "w:" + w.id] = w));
+    reviews.forEach((v) => (m[p + "r:" + (v.work || v.ref) + ":" + v.by] = v));
+  }
+  return m;
+}
+export function combine(m: Parts) {
+  const { contests, roster, ...meta } = m.room;
+  const reviews: Parts = {};
+  for (const [key, v] of Object.entries(m))
+    if (key.includes(":r:")) (reviews[key.split(":")[0]] ??= []).push(v);
+  return {
+    ...meta,
+    roster: roster.map((id) => m["s:" + id]),
+    contests: contests.map((id) => {
+      const p = id + ":",
+        c = m[p + "c"];
+      return {
+        ...c,
+        checkpoint: m[p + "backup"],
+        works: c.works.map((k) => m[p + "w:" + k]),
+        reviews: reviews[id] || [],
+      };
+    }),
+  };
+}
+export function diffParts(prev: Parts, now: Parts) {
+  const patch: Parts = {};
+  for (const k in prev) if (!(k in now)) patch[k] = null;
+  for (const k in now)
+    if (!(k in prev) || JSON.stringify(now[k]) !== JSON.stringify(prev[k]))
+      patch[k] = now[k];
+  return patch;
+}
+export function applyParts(prev: Parts, patch: Parts) {
+  const next = { ...prev };
+  for (const [key, value] of Object.entries(patch))
+    if (value === null) delete next[key];
+    else next[key] = value;
+  return next;
+}

@@ -1,4 +1,4 @@
-import type { Review } from "../lib/model";
+import type { Review, Contest } from "../lib/model";
 export function download(name: string, data: any) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([data]));
@@ -10,19 +10,46 @@ export async function excel(
   name: string,
   rows: (string | number)[][],
   reviews: Review[],
+  c: Contest,
 ) {
   const Excel = (await import("exceljs/dist/exceljs.min.js")).default;
   const book = new Excel.Workbook();
   for (const [i, data] of [
     rows,
     [
-      ["작품 번호", "점수", "한 줄 심사평", "검토 표시", "점수 반영"],
+      [
+        "작품 번호",
+        "점수",
+        "한 줄 심사평",
+        "검토 표시",
+        "점수 반영",
+        "구분",
+        "인용문",
+        "개선 의견",
+      ],
       ...reviews.map((v) => [
         v.work.slice(-5),
         v.points,
         v.note,
         v.flag,
-        v.invalid ? "제외" : "반영",
+        v.invalid ||
+        v.by === c.works.find((w) => w.id === v.work)?.author ||
+        (v.by === "teacher"
+          ? c.judging === "전원 심사"
+          : c.format === "감상 중심" ||
+            c.judging === "교사 단독 심사" ||
+            (c.weight === 0 &&
+              c.judging !== "전원 심사" &&
+              c.method !== "원본 합산"))
+          ? "제외"
+          : "반영",
+        v.by === "teacher"
+          ? "교사"
+          : v.by === c.works.find((w) => w.id === v.work)?.author
+            ? "자기"
+            : "친구",
+        v.quote || "",
+        v.improve || "",
       ]),
     ],
   ].entries()) {
@@ -74,6 +101,7 @@ export async function hwpx(
   pages: string[][],
   images: string[] = [],
   format = "A4",
+  binding = 0,
 ) {
   const zip = (await import("jszip")).default;
   const z = await zip.loadAsync(
@@ -99,7 +127,7 @@ export async function hwpx(
       await im.decode();
       const ratio = Math.min(
         (pw - 18000) / im.naturalWidth,
-        (ph - 32500) / im.naturalHeight,
+        Math.min(19000, ph - 32500) / im.naturalHeight,
       );
       const pic = shape
         .replaceAll("34016", String(Math.round(im.naturalWidth * ratio)))
@@ -158,6 +186,11 @@ export async function hwpx(
         'width="59528" height="84186"',
         'width="' + pw + '" height="' + ph + '"',
       )
+      .replace(/gutter="\d+"/, 'gutter="' + Math.round(binding * 283.46) + '"')
+      .replace(
+        'gutterType="LEFT_ONLY"',
+        binding ? 'gutterType="LEFT_RIGHT"' : 'gutterType="LEFT_ONLY"',
+      )
       .replace("</hs:sec>", block + "</hs:sec>"),
   );
   z.file("Preview/PrvText.txt", pages.flat().join("\n").slice(0, 1500));
@@ -173,6 +206,7 @@ export function printPages(
   size = "A4",
   theme = "밤하늘",
   images: string[] = [],
+  binding = 0,
 ) {
   document.querySelector("#output")?.remove();
   const box = document.createElement("div");
@@ -189,7 +223,13 @@ export function printPages(
   box.innerHTML =
     "<style>@page{size:" +
     size +
-    ";margin:15mm;@bottom-center{content:counter(page)}} @media print{body>*:not(#output),#printMenu{display:none!important} #output{position:static!important;padding:0!important;overflow:visible!important}#output section{margin:0!important;box-shadow:none!important;padding:6mm!important;max-width:none!important}}#output{position:fixed;inset:0;background:#f3f0eb;z-index:300;overflow:auto;padding:16px;color:#1c2c49}#printMenu{position:sticky;top:0;text-align:center;background:white;padding:10px}#output section{background:white;margin:20px auto;padding:10%;max-width:800px;white-space:pre-wrap;overflow-wrap:anywhere;break-after:page;line-height:1.85}#output section:last-child{break-after:auto}#output section.cert,#output section.book:first-of-type{border:5px double " +
+    ";margin:15mm;@bottom-center{content:counter(page)}} @page:left{margin-right:" +
+    (15 + binding) +
+    "mm}@page:right{margin-left:" +
+    (15 + binding) +
+    "mm} @media print{#output section.book{font-size:10.5pt;line-height:1.55}#output section.book h2{font-size:17pt;margin-bottom:3mm}#output section.book img{max-height:68mm;max-width:96%;object-fit:contain}#output section.book:first-of-type{min-height:120mm}#output section.book:not(:first-of-type) h2{border-bottom:2px solid " +
+    color +
+    "} body>*:not(#output),#printMenu{display:none!important} #output{position:static!important;padding:0!important;overflow:visible!important}#output section{margin:0!important;box-shadow:none!important;padding:6mm!important;max-width:none!important}}#output{position:fixed;inset:0;background:#f3f0eb;z-index:300;overflow:auto;padding:16px;color:#1c2c49}#printMenu{position:sticky;top:0;text-align:center;background:white;padding:10px}#output section{background:white;margin:20px auto;padding:10%;max-width:800px;white-space:pre-wrap;overflow-wrap:anywhere;break-after:page;line-height:1.85}#output section:last-child{break-after:auto}#output section.cert,#output section.book:first-of-type{border:5px double " +
     color +
     ";text-align:center;min-height:150mm;display:flex;flex-direction:column;justify-content:center}#output h2{color:" +
     color +
