@@ -269,6 +269,12 @@ function Home({ open, trial }: any) {
         <span>✦</span> 글감 500개 <i /> 대회 12종 <i /> 학급 작품집{" "}
         <span>✦</span>
       </div>
+      <p className="ysFoot">
+        © 2026 엽쌤. All rights reserved. ·{" "}
+        <a href="https://gmlduqzhd123-lab.github.io/YScode/">
+          엽쌤의 다른 앱 보기 →
+        </a>
+      </p>
     </main>
   );
 }
@@ -723,6 +729,12 @@ export default function App() {
               엽쌤스쿨 <b>글쓰기 대회</b>
             </button>
             <nav>
+              <button className="ysBtn" data-ys-install="">
+                📲 <span>앱 </span>설치
+              </button>
+              <button className="ysBtn" data-qr="" aria-label="QR 코드로 접속">
+                📱 QR
+              </button>
               {data.teacher && r && (
                 <button
                   onClick={async () => {

@@ -1280,3 +1280,34 @@ article,
     justify-content: end;
   }
 }
+
+/* 엽쌤 앱 공통: 머리글 오른쪽 📲 앱 설치 · 📱 QR, 첫 화면 아래 © 문구 */
+header button.ysBtn {
+  border: 1px solid #d6dbe2;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+header button.ysBtn:hover {
+  background: #f4f5f9;
+}
+.ysFoot {
+  text-align: center;
+  color: #66738a;
+  font-size: 13px;
+  margin-top: 18px;
+}
+.ysFoot a {
+  color: var(--ink);
+  font-weight: 700;
+  text-underline-offset: 3px;
+}
+@media (max-width: 640px) {
+  header button.ysBtn {
+    padding: 5px 9px;
+  }
+  header button.ysBtn + button.ysBtn {
+    margin-left: 4px;
+  }
+}
