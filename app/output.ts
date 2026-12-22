@@ -26,6 +26,7 @@ export async function excel(
         "구분",
         "인용문",
         "개선 의견",
+        "심사 단계",
       ],
       ...reviews.map((v) => [
         v.work.slice(-5),
@@ -35,10 +36,18 @@ export async function excel(
         v.invalid ||
         v.by === c.works.find((w) => w.id === v.work)?.author ||
         (v.by === "teacher"
-          ? c.judging === "전원 심사"
+          ? v.roundLabel === "예선"
+            ? (c.qualWeight ?? 100) === 100
+            : c.judging === "전원 심사" ||
+              (c.weight === 100 &&
+                c.method !== "원본 합산" &&
+                c.judging !== "교사 단독 심사" &&
+                !c.works.find((w) => w.id === v.work)?.teacherOnly)
           : c.format === "감상 중심" ||
+            (v.roundLabel === "예선" && c.qualWeight === 0) ||
             c.judging === "교사 단독 심사" ||
-            (c.weight === 0 &&
+            (v.roundLabel !== "예선" &&
+              c.weight === 0 &&
               c.judging !== "전원 심사" &&
               c.method !== "원본 합산"))
           ? "제외"
@@ -50,6 +59,7 @@ export async function excel(
             : "친구",
         v.quote || "",
         v.improve || "",
+        v.roundLabel || "본심",
       ]),
     ],
   ].entries()) {
@@ -233,7 +243,7 @@ export function printPages(
     color +
     ";text-align:center;min-height:150mm;display:flex;flex-direction:column;justify-content:center}#output h2{color:" +
     color +
-    ';font-size:24pt}#output section.cards{display:block;break-inside:avoid;break-after:auto;padding:16px;border:1px dashed gray}#output section.cards h2{font-size:14pt}#output img{max-width:96%;max-height:130mm}</style><div id="printMenu"><button class="primary">인쇄 · PDF 저장</button> <button>닫기</button></div>' +
+    ';font-size:24pt}#output section.manuscriptSheet img,#output section.ruledSheet img{height:24mm;float:right}#output section.manuscriptSheet h2,#output section.ruledSheet h2{font-size:15pt;margin:0 0 4mm}#output section.manuscriptSheet div:empty{height:7.5mm;width:150mm;max-width:100%;margin-top:1mm;border:1px solid #8290a6;background:repeating-linear-gradient(90deg,transparent 0 calc(5% - 1px),#8290a6 calc(5% - 1px) 5%);print-color-adjust:exact}#output section.ruledSheet div:empty{height:8.5mm;border-bottom:1px solid #8290a6}#output section.cards{display:block;break-inside:avoid;break-after:auto;padding:16px;border:1px dashed gray}#output section.cards h2{font-size:14pt}#output img{max-width:96%;max-height:130mm}</style><div id="printMenu"><button class="primary">인쇄 · PDF 저장</button> <button>닫기</button></div>' +
     pages
       .map(
         (lines, i) =>

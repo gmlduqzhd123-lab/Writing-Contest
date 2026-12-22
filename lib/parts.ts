@@ -10,12 +10,37 @@ export function divide(room: any): Parts {
     },
   };
   roster.forEach((x) => (m["s:" + x.id] = x));
-  for (const { works, reviews, checkpoint, ...c } of contests) {
+  for (const {
+    works,
+    reviews,
+    checkpoint,
+    earlier,
+    scratch,
+    ...c
+  } of contests) {
     const p = c.id + ":";
     if (checkpoint) m[p + "backup"] = checkpoint;
-    m[p + "c"] = { ...c, works: works.map((x) => x.id) };
+    const notes = Object.keys(scratch || {});
+    if (scratch) for (const k of notes) m[p + "scratch:" + k] = scratch[k];
+    earlier?.forEach((point, i) => (m[p + "older:" + i] = point));
+    m[p + "c"] = {
+      ...c,
+      ...(earlier ? { olderCount: earlier.length } : {}),
+      ...(scratch ? { scratchKeys: notes } : {}),
+      works: works.map((x) => x.id),
+    };
     works.forEach((w) => (m[p + "w:" + w.id] = w));
-    reviews.forEach((v) => (m[p + "r:" + (v.work || v.ref) + ":" + v.by] = v));
+    reviews.forEach(
+      (v) =>
+        (m[
+          p +
+            "r:" +
+            (v.work || v.ref) +
+            ":" +
+            v.by +
+            (v.roundLabel ? ":" + v.roundLabel : "")
+        ] = v),
+    );
   }
   return m;
 }
@@ -29,10 +54,25 @@ export function combine(m: Parts) {
     roster: roster.map((id) => m["s:" + id]),
     contests: contests.map((id) => {
       const p = id + ":",
-        c = m[p + "c"];
+        { olderCount, scratchKeys, ...c } = m[p + "c"];
       return {
         ...c,
         checkpoint: m[p + "backup"],
+        ...(olderCount !== undefined
+          ? {
+              earlier: Array.from(
+                { length: olderCount },
+                (_, i) => m[p + "older:" + i],
+              ),
+            }
+          : {}),
+        ...(scratchKeys
+          ? {
+              scratch: Object.fromEntries(
+                scratchKeys.map((k) => [k, m[p + "scratch:" + k]]),
+              ),
+            }
+          : {}),
         works: c.works.map((k) => m[p + "w:" + k]),
         reviews: reviews[id] || [],
       };

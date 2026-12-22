@@ -270,6 +270,15 @@ test("moderation stays locked and scratch is private", () => {
   teacher("moderate", { work, by, unlock: true });
   send();
   expect(c.reviews[0].history).toHaveLength(1);
+  expect(next).toThrow(/심사/);
+  for (const [who, ids] of Object.entries(c.tasks))
+    for (const key of ids)
+      if (who !== by || key !== work)
+        run(who, "review", {
+          work: key,
+          marks: [8, 8, 8, 8, 8],
+          note: "구성이 좋았어요.",
+        });
   next();
   expect(() => send()).toThrow();
 });
@@ -330,6 +339,8 @@ test("one review changes one storage row and reconstructs the class", () => {
 test("consent, reports, class messages and joint revisions respect publication", () => {
   const { r, c, teacher, open, run, next } = make(2, {
     approveNotes: true,
+    self: false,
+    minNotes: 0,
     method: methods[0],
   });
   open();
@@ -355,6 +366,9 @@ test("consent, reports, class messages and joint revisions respect publication",
   next();
   next();
   teacher("extraAward", { sid, value: "성장상" });
+  expect(next).toThrow(/승인/);
+  for (const v of c.reviews.filter((v) => v.by !== "teacher"))
+    teacher("moderate", { by: v.by, work: v.work, hide: true });
   next();
   const read = () =>
     view(r, sid).contests[0].reviews.find((v) => v.by === "peer") as any;
@@ -364,7 +378,8 @@ test("consent, reports, class messages and joint revisions respect publication",
   run(sid, "report", { ref: read().ref, reason: "확인 부탁" });
   expect(read()).toBeUndefined();
   teacher("storeContest");
-  expect(view(r, sid).contests.length).toBe(0);
+  expect(view(r, sid).contests[0].summaryOnly).toBe(true);
+  expect(view(r, sid).contests[0].works[0].body).toBe("");
   teacher("storeContest");
   expect(view(r, sid).contests[0].awardsExtra?.[sid]).toBe("성장상");
 });
@@ -381,6 +396,7 @@ test("short modes, long modes and feedback-only reviews", () => {
   }
   const { r, c, run, teacher, open, next } = make(2, {
     format: "감상 중심",
+    self: false,
     method: methods[0],
   });
   open();
@@ -390,6 +406,10 @@ test("short modes, long modes and feedback-only reviews", () => {
     note: "오늘의 이야기",
   });
   expect(c.reviews[0].marks).toHaveLength(0);
+  run(r.roster[1].id, "review", {
+    work: c.works[0].id,
+    note: "정말 신기했어요.",
+  });
   next();
   for (const w of c.works)
     teacher("review", {

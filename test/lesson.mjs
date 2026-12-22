@@ -115,7 +115,19 @@ try {
   const sel = s.getByLabel("심사 작품"),
     key = await sel.inputValue();
   await sel.selectOption({ index: 1 });
+  await s.waitForFunction(
+    (k) =>
+      document.querySelector('select[aria-label="심사 작품"]')?.value !== k &&
+      document.querySelector("textarea")?.value === "",
+    key,
+  );
   await sel.selectOption(key);
+  await s.waitForFunction(
+    (k) =>
+      document.querySelector('select[aria-label="심사 작품"]')?.value === k &&
+      document.querySelector("textarea")?.value === "다시 보이는 심사평",
+    key,
+  );
   await click(s, "심사표");
   await s.waitForFunction(
     () => document.querySelector("textarea")?.value === "다시 보이는 심사평",

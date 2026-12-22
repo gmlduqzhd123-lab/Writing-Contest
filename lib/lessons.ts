@@ -142,3 +142,83 @@ export const suggestionsByType: Record<number, string[]> = {
     "친구에게 이 영화를 추천하고 싶은 이유",
   ],
 };
+
+export const durations = [
+  [20, 12, 5, 3, 2, 100],
+  [40, 23, 10, 7, 5, 200],
+  [80, 50, 20, 10, 10, 400],
+  [120, 70, 30, 20, 15, 600],
+];
+export function timedLesson(grade: string, minutes: number, kind: number) {
+  const [, writing, , , count, target] = durations.find(
+    (x) => x[0] === minutes,
+  )!;
+  const age = Number.parseInt(grade) || 5;
+  const words =
+    Math.round(
+      (target *
+        (age <= 2 ? 0.45 : age <= 4 ? 0.7 : 1) *
+        ([4, 5, 7].includes(kind) ? 1.15 : 1)) /
+        10,
+    ) * 10;
+  return {
+    planMinutes: minutes,
+    minutes: writing,
+    words,
+    sentences: Math.max(2, Math.round(words / 25)),
+    judging: "무작위 심사",
+    count,
+    self: false,
+    format:
+      count === 5 ? "기본 심사" : count === 10 ? "집중 심사" : "직접 설정",
+    method: "비율 합산",
+    weight: 70,
+    approveNotes: true,
+    policy: "권장형",
+    minNotes: 1,
+  };
+}
+export function descriptor(label: string, ratio: number) {
+  const levels = /표현|문장/.test(label)
+    ? [
+        "장면이 또렷하고 표현이 생생해요",
+        "상황과 마음이 잘 드러나요",
+        "이해하기 쉽지만 표현이 단순해요",
+        "장면을 상상하기 어려워요",
+        "상황 설명을 더하면 좋겠어요",
+      ]
+    : /맞춤법|글씨|문단|구조/.test(label)
+      ? [
+          "문단과 표기가 정확해 읽기 편해요",
+          "구분이 뚜렷하고 실수가 드물어요",
+          "대체로 읽을 수 있어요",
+          "구분이나 표기를 여러 곳 다듬어야 해요",
+          "읽기가 어려워 함께 점검해야 해요",
+        ]
+      : /분량/.test(label)
+        ? [
+            "필요한 내용을 충분히 담았어요",
+            "거의 모두 담았어요",
+            "핵심은 있지만 설명이 짧아요",
+            "중요한 부분을 더 써야 해요",
+            "아직 시작 부분만 보여요",
+          ]
+        : /근거|설득|주장/.test(label)
+          ? [
+              "근거와 사례가 주장을 뒷받침해요",
+              "근거가 알맞아요",
+              "주장과 근거가 일부 연결돼요",
+              "근거가 모호해요",
+              "주장의 이유를 알려 주세요",
+            ]
+          : [
+              "구체적인 예와 나만의 생각이 돋보여요",
+              "주제가 분명하고 예가 있어요",
+              "중심 생각이 보여요",
+              "주제와 연결이 약해요",
+              "중심 생각을 보충하면 좋겠어요",
+            ];
+  return ratio === 0
+    ? "아직 확인하기 어려워요"
+    : levels[Math.min(4, Math.max(0, 5 - Math.ceil(ratio * 5)))];
+}

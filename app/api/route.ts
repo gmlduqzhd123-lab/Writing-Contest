@@ -88,7 +88,10 @@ async function account(id: string) {
   return { teacher: true, name: user.name, rooms: user.rooms };
 }
 const keyOf = (code: string) => "class_" + code;
-const lastSeen = new Map<string, { tag: string; now: Parts }>();
+const lastSeen = new Map<
+  string,
+  { tag: string; now: Parts; rev: number; focus: string }
+>();
 // The event contains only a revision number. Every content request checks the current session.
 export async function GET(req: NextRequest) {
   const s = verify(req.cookies.get(cookie)?.value || "");
@@ -299,6 +302,46 @@ export async function POST(req: NextRequest) {
       });
       return reply({ room: view(restored, "teacher") });
     }
+    if (teacher && a === "tidy") {
+      const source: Room = await get(key);
+      allow(source, s);
+      const used = (room?: Room) => {
+        const ids = new Set<string>();
+        const visit = (c: Room["contests"][number]) => {
+          for (const w of c.works)
+            for (const k of [w.picture, ...(w.photos || [])]) if (k) ids.add(k);
+          if (c.checkpoint) visit(c.checkpoint);
+          c.earlier?.forEach(visit);
+        };
+        room?.contests.forEach(visit);
+        return ids;
+      };
+      const backup = used(await get(backupKey(source)));
+      const reserved = await change(key, (v: Room) => {
+        allow(v, s);
+        const keep = used(v);
+        const remove = (v.uploads || [])
+          .filter(
+            (k) =>
+              !backup.has(k) &&
+              !keep.has(k) &&
+              !!v.uploadTimes?.[k] &&
+              v.uploadTimes[k] < Date.now() - 86400000,
+          )
+          .slice(0, 30);
+        v.uploads = v.uploads?.filter((k) => !remove.includes(k));
+        for (const k of remove) delete v.uploadTimes![k];
+        return v;
+      });
+      const ids =
+        source.uploads?.filter((x) => !reserved.uploads?.includes(x)) || [];
+      for (const k of ids)
+        await change("image_" + k, (img) => {
+          check(!img || img.room === code);
+          return null;
+        });
+      return reply({ room: view(reserved, "teacher"), removed: ids.length });
+    }
     if (a === "delete" && teacher) {
       const room: Room = await get(key);
       allow(room, s);
@@ -325,14 +368,18 @@ export async function POST(req: NextRequest) {
       return reply(await account(teacher));
     }
     const display = (r: Room) => ({ room: view(r, id), student: s.id });
+    const focus =
+      typeof b.focus === "string" && /^[0-9a-f]{20}$/.test(b.focus)
+        ? b.focus
+        : "";
     const packet = (room: Room, rev = 0) => {
-      const safe = view(room, id);
+      const safe = view(room, id, focus);
       const now = divide(safe),
         tag = hash(JSON.stringify(now)),
         cacheKey = key + ":" + id + ":" + room.owner + ":" + (s.device || "");
       const prev = lastSeen.get(cacheKey);
       if (lastSeen.size > 42) lastSeen.clear();
-      lastSeen.set(cacheKey, { tag, now });
+      lastSeen.set(cacheKey, { tag, now, rev, focus });
       return reply(
         prev && b.tag === prev.tag
           ? { tag, rev, patch: diffParts(prev.now, now) }
@@ -360,6 +407,17 @@ export async function POST(req: NextRequest) {
         });
         rev = 0;
       }
+      const prev = lastSeen.get(
+        key + ":" + id + ":" + v.owner + ":" + (s.device || ""),
+      );
+      if (
+        rev &&
+        prev &&
+        prev.rev === rev &&
+        prev.focus === focus &&
+        b.tag === prev.tag
+      )
+        return reply({ tag: b.tag, rev, patch: {} });
       return packet(v, rev);
     }
     if (["session", "read", "photo", "upload"].includes(a)) {
@@ -377,7 +435,7 @@ export async function POST(req: NextRequest) {
       const data = display(r);
       if (a === "upload") {
         check(
-          s.id &&
+          (s.id || (teacher && r.roster.some((x) => x.id === b.sid))) &&
             r.contests.some(
               (c) =>
                 c.id === b.cid &&
@@ -402,11 +460,12 @@ export async function POST(req: NextRequest) {
           const imgs: string[] = v.uploads || [];
           check(imgs.length < 600, "학급 사진 한도에 도달했습니다.");
           v.uploads = [...imgs, picture];
+          (v.uploadTimes ??= {})[picture] = Date.now();
           return v;
         });
         await change("image_" + picture, () => ({
           room: code,
-          owner: s.id,
+          owner: s.id || b.sid,
           photo: "data:image/jpeg;base64," + buf.toString("base64"),
         }));
         return reply({ picture });
@@ -414,7 +473,8 @@ export async function POST(req: NextRequest) {
       if (a === "photo") {
         const img = await get("image_" + clean(b.picture, 20));
         check(
-          (s.id && img?.owner === s.id) ||
+          (teacher && r.uploads?.includes(b.picture)) ||
+            (s.id && img?.owner === s.id) ||
             data.room.contests.some((c) =>
               c.works.some(
                 (w) =>
@@ -429,21 +489,30 @@ export async function POST(req: NextRequest) {
       }
       return reply(data);
     }
-    if (["draft", "submit"].includes(a))
-      for (const picture of new Set(
-        [
-          b.picture,
-          ...z
-            .array(z.string().length(20))
-            .max(4)
-            .parse(b.photos || []),
-        ].filter(Boolean),
-      )) {
-        const img = await get("image_" + clean(picture, 20));
-        check(img && img.room === code && img.owner === s.id);
-      }
+    const pictures: string[] =
+      a === "scan"
+        ? z.array(z.string().length(20)).min(1).max(5).parse(b.images)
+        : ["draft", "submit"].includes(a)
+          ? [
+              clean(b.picture, 20),
+              ...z
+                .array(z.string().length(20))
+                .max(4)
+                .parse(b.photos || []),
+            ].filter(Boolean)
+          : [];
+    for (const picture of new Set(pictures)) {
+      const img = await get("image_" + picture);
+      check(
+        img &&
+          img.room === code &&
+          img.owner === (teacher && a === "scan" ? b.sid : s.id),
+      );
+    }
     const r = await change(key, (v: Room) => {
       allow(v, s);
+      for (const k of pictures)
+        check(v.uploads?.includes(k), "사진을 다시 첨부해 주세요.");
       mutate(launch(v), id, b);
       return v;
     });

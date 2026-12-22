@@ -1,6 +1,12 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
 import {
+  allNotes,
+  balanced,
+  qualify,
+  pending,
+  reviewGroup,
+  friendly,
   allocate,
   allowedReview,
   limits,
@@ -11,6 +17,7 @@ import {
   left,
   maximum,
   stages,
+  units,
   sum,
   suggestions,
   type Contest,
@@ -83,9 +90,36 @@ export const spec = z.object({
     .optional(),
   approveNotes: z.boolean().optional(),
   goal: num(2500).optional(),
+  purpose: z.enum(["대회", "감상 나눔", "성장"]).optional(),
+  term: z.string().max(30).optional(),
+  support: num(4).optional(),
+  minNotes: num(10).optional(),
+  qualWeight: num().optional(),
+  tieRule: z.enum(["공동 진출", "교사 선택"]).optional(),
+  planMinutes: num(360).optional(),
+  reflectionRequired: z.boolean().optional(),
 });
 export function newContest(data: any) {
   const o = spec.parse(data);
+  if (o.purpose === "감상 나눔" || o.purpose === "성장") {
+    if (friendly(o)) {
+      o.format = "감상 중심";
+      o.weight = 0;
+    } else o.format = "직접 설정";
+    o.judging = judging[2];
+    o.method = methods[0];
+    o.self = false;
+    o.reward = 0;
+  }
+  if (o.format === "예선·결선") {
+    o.judging = judging[2];
+    o.method = methods[0];
+    o.self = false;
+  }
+  if (o.format === "감상 중심") {
+    o.method = methods[0];
+    o.weight = 0;
+  }
   check(
     o.judging === judging[4] || maximum(o) > 0,
     "학생 심사 항목을 한 개 이상 선택해 주세요.",
@@ -145,20 +179,14 @@ export function opening(c: Contest, r: Room) {
     )
     .map((s) => s.id);
   if (!Object.keys(c.tasks).length) c.tasks = allocate(c, ids, shuffle);
-  else
-    for (const w of c.works.filter(
-      (x) =>
-        x.approved &&
-        !c.finalists &&
-        !Object.values(c.tasks).some((ids) => ids.includes(x.id)),
-    ))
-      addLate(c, r, w);
+  c.tasks = balanced(c, r);
   if (c.judging !== judging[4])
     check(
       c.works
         .filter((w) => w.approved)
         .every(
           (w) =>
+            w.teacherOnly ||
             (c.finalists && !c.finalists.includes(w.id)) ||
             Object.entries(c.tasks).some(
               ([id, a]) => id !== w.author && a.includes(w.id),
@@ -170,74 +198,33 @@ export function opening(c: Contest, r: Room) {
 const bad = /씨발|병신|꺼져|죽어|시발놈|ㅂㅅ|ㅅㅂ/;
 function hashNote(v: Review) {
   return createHash("sha256")
-    .update(v.by + ":" + v.work)
+    .update(v.by + ":" + v.work + (v.roundLabel || ""))
     .digest("hex")
     .slice(0, 20);
 }
-function backup(c: Contest) {
-  c.checkpoint = structuredClone({ ...c, checkpoint: undefined });
-  c.savedAt = Date.now();
+function stripped(c: Contest): Contest {
+  return { ...c, checkpoint: undefined, earlier: undefined, points: undefined };
 }
-function reassign(c: Contest, r: Room, only?: string) {
-  for (const [sid, tasks] of Object.entries(structuredClone(c.tasks))) {
-    if (only && only !== sid) continue;
-    for (const key of [...tasks]) {
-      if (c.reviews.some((x) => x.by === sid && x.work === key && !x.invalid))
-        continue;
-      const author = c.works.find((x) => x.id === key)?.author;
-      const options = r.roster
-        .filter(
-          (s) =>
-            !s.absent &&
-            s.id !== sid &&
-            s.id !== author &&
-            c.tasks[s.id] &&
-            !c.tasks[s.id].includes(key),
-        )
-        .sort((x, y) => c.tasks[x.id].length - c.tasks[y.id].length);
-      const to = options[0]?.id;
-      if (to && author !== sid) c.tasks[to].push(key);
-      else if (
-        sid !== author &&
-        !Object.entries(c.tasks).some(
-          ([other, ks]) =>
-            other !== sid &&
-            other !== author &&
-            ks.includes(key) &&
-            (!r.roster.find((s) => s.id === other)?.absent ||
-              c.reviews.some(
-                (x) => x.by === other && x.work === key && !x.invalid,
-              )),
-        )
-      )
-        continue;
-      c.tasks[sid] = c.tasks[sid].filter((k) => k !== key);
-    }
-  }
+function backup(c: Contest, keep = 2) {
+  const previous = [
+    ...(c.checkpoint ? [c.checkpoint] : []),
+    ...(c.earlier || []),
+  ].slice(0, keep - 1);
+  const at = Date.now();
+  c.checkpoint = structuredClone({ ...stripped(c), savedAt: at });
+  c.earlier = previous.map(stripped);
+  c.savedAt = at;
 }
-function addLate(c: Contest, r: Room, w: Work) {
-  const peers = r.roster
-    .filter(
-      (s) =>
-        !s.absent &&
-        s.id !== w.author &&
-        (c.judging !== judging[3] || c.judges.includes(s.id)) &&
-        c.tasks[s.id],
-    )
-    .sort((x, y) => c.tasks[x.id].length - c.tasks[y.id].length);
-  if (c.judging === judging[4]) return;
-  check(peers.length, "심사자를 먼저 복귀시켜 주세요.");
-  const n = c.judging === judging[2] ? c.count : peers.length;
-  for (const s of peers.slice(0, n))
-    if (!c.tasks[s.id].includes(w.id)) c.tasks[s.id].push(w.id);
-  if (c.judging !== judging[3] || c.judges.includes(w.author)) {
-    c.tasks[w.author] =
-      c.tasks[w.author] ||
-      shuffle(
-        c.works.filter((x) => x.approved && x.id !== w.id).map((x) => x.id),
-      )
-        .slice(0, c.judging === judging[2] ? n : 50)
-        .concat(c.self ? [w.id] : []);
+function addLate(c: Contest, r: Room, w: Work, solo: boolean) {
+  if (solo || c.stage === 3 || c.judging === judging[4]) w.teacherOnly = true;
+  else {
+    c.tasks = balanced(c, r);
+    check(
+      Object.entries(c.tasks).some(
+        ([id, x]) => id !== w.author && x.includes(w.id),
+      ),
+      "심사자가 부족합니다. 교사 단독으로 승인해 주세요.",
+    );
   }
   c.late = c.late?.filter((id) => id !== w.author);
 }
@@ -252,10 +239,26 @@ export function mutate(r: Room, id: string, b: any) {
       student.help = clean(b.text, 160);
       return;
     }
+    if (a === "goalText") {
+      student.goalText = clean(b.text, 150);
+      return;
+    }
     if (a === "profile") {
       student.bio = clean(b.text, 120);
       return;
     }
+  }
+  if (t && a === "keep") {
+    r.keep = num(3, 1).parse(b.value);
+    for (const c of r.contests) c.earlier = c.earlier?.slice(0, r.keep - 1);
+    return;
+  }
+  if (t && a === "phrases") {
+    r.phrases = z
+      .array(z.string().trim().min(1).max(300))
+      .max(40)
+      .parse(b.list);
+    return;
   }
   if (t && a === "notice") {
     r.notice = clean(b.text, 240);
@@ -276,7 +279,25 @@ export function mutate(r: Room, id: string, b: any) {
     check(s);
     if (a === "direct") s.message = clean(b.text, 220);
     if (a === "resolve") s.help = "";
-    if (a === "observe") s.observed = clean(b.text, 1200);
+    if (a === "observe") {
+      const text = clean(b.text, 1200);
+      check(text, "관찰 내용을 적어 주세요.");
+      const notes =
+        s.observations ??
+        (s.observed ? [{ text: s.observed, term: "이전 기록", at: 0 }] : []);
+      s.observed = text;
+      s.observations = [
+        {
+          at: Date.now(),
+          term:
+            clean(b.term, 30) ||
+            r.contests.find((x) => x.id === b.cid)?.term ||
+            "",
+          text,
+        },
+        ...notes,
+      ];
+    }
     if (a === "consent") s.consent = !!b.value;
     if (a === "disconnect") {
       s.session = uid();
@@ -331,9 +352,8 @@ export function mutate(r: Room, id: string, b: any) {
         if (s.absent) {
           s.session = uid();
           s.seen = 0;
-          for (const c of r.contests)
-            if ([2, 3].includes(c.stage)) reassign(c, r, s.id);
         }
+        for (const c of r.contests) if (c.stage === 2) c.tasks = balanced(c, r);
       }
       return;
     }
@@ -343,7 +363,86 @@ export function mutate(r: Room, id: string, b: any) {
   const work = c.works.find((w) => w.id === b.work);
   const mine = c.works.find((w) => w.author === id);
   const log = (s: string) => c.log.unshift(new Date().toISOString() + " " + s);
+  const peer = r.roster.find((x) => x.id === b.sid);
   const late = !!c.late?.includes(id);
+  if (["scan", "defer", "paperState"].includes(a))
+    check(!c.suspended && !c.stored, "수업 재개 후 진행해 주세요.");
+  if (t && a === "publishBatch" && c.stage >= 2) {
+    const refs = z
+      .array(
+        z.tuple([
+          str,
+          str,
+          z.boolean().optional(),
+          z.string().optional(),
+          z.string().optional(),
+          z.string().optional(),
+        ]),
+      )
+      .min(1)
+      .max(2500)
+      .parse(b.refs);
+    const items = refs.map(([by, work, qual]) =>
+      (qual ? c.preliminary : c.reviews)?.find(
+        (x) => x.work === work && x.by === by,
+      ),
+    );
+    check(
+      items.every(
+        (v, i) =>
+          v &&
+          (refs[i][3] === undefined ||
+            (v.note === refs[i][3] &&
+              (v.improve || "") === refs[i][4] &&
+              (v.quote || "") === refs[i][5])) &&
+          v.by !== "teacher" &&
+          reviewGroup(c, v) === "일반" &&
+          !v.invalid &&
+          !v.hidden &&
+          !v.report,
+      ),
+      "검토가 필요한 평이 포함되어 있어요. 다시 확인해 주세요.",
+    );
+    for (const v of items) {
+      v!.approved = true;
+      v!.locked = true;
+    }
+    log("일반 심사평 승인 " + items.length + "건");
+    return;
+  }
+  if (t && a === "defer" && work && [2, 3].includes(c.stage)) {
+    const list = c.deferred || [];
+    c.deferred = list.includes(work.id)
+      ? list.filter((x) => x !== work.id)
+      : [...list, work.id];
+    return;
+  }
+  if (t && a === "paperState" && work) {
+    work.handoff = z.enum(["준비", "배부", "회수"]).parse(b.value);
+    return;
+  }
+  if (t && a === "scan" && peer && c.stage === 1) {
+    const w = c.works.find((w) => w.author === peer.id);
+    check(
+      !w?.submitted && !w?.body && !w?.picture && !w?.plan?.some(Boolean),
+      "학생의 기존 원고를 먼저 확인하세요.",
+    );
+    const pics = z.array(z.string().length(20)).min(1).max(5).parse(b.images);
+    const item = {
+      title: clean(b.title) || "종이 작품",
+      pen: w?.pen || "작가 " + (r.roster.indexOf(peer) + 1),
+      prompt: w?.prompt || c.prompts[0],
+      picture: pics[0],
+      photos: pics.slice(1),
+      submitted: true,
+      approved: false,
+      activity: Date.now(),
+      version: (w?.version || 0) + 1,
+    };
+    if (w) Object.assign(w, item);
+    else c.works.push({ ...item, id: uid(), author: peer.id, body: "" });
+    return;
+  }
   if (a === "scratch") {
     check(!c.suspended && !c.stored);
     const data = z
@@ -373,10 +472,17 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (t && a === "undo" && c.checkpoint) {
-    const prev = c.checkpoint;
-    const current = { ...c, checkpoint: undefined };
+    const backups = [c.checkpoint, ...(c.earlier || [])];
+    const prev = backups[b.index ?? 0];
+    check(prev && typeof prev === "object" && typeof prev.stage === "number");
+    const current = { ...stripped(c), savedAt: Date.now() };
     Object.keys(c).forEach((k) => delete c[k]);
-    Object.assign(c, prev, { checkpoint: current });
+    Object.assign(c, stripped(prev), {
+      checkpoint: current,
+      savedAt: current.savedAt,
+      earlier: backups.filter((x) => x !== prev).slice(0, (r.keep || 2) - 1),
+    });
+    if (c.stage === 2) c.tasks = balanced(c, r);
     log("자동 백업 복원");
     return;
   }
@@ -389,13 +495,33 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (t && a === "storeContest" && c.stage >= 5) {
+    if (!c.stored && c.reflectionRequired)
+      check(
+        c.stage === 6 &&
+          c.works
+            .filter(
+              (w) =>
+                w.approved && !r.roster.find((s) => s.id === w.author)?.absent,
+            )
+            .every(
+              (w) =>
+                w.reflection?.some((a) => a.trim()) &&
+                w.revision &&
+                w.revision !== w.body,
+            ),
+        "고쳐쓰기와 되돌아보기를 먼저 완료해 주세요.",
+      );
     c.stored = !c.stored;
     return;
   }
   check(!c.suspended && !c.stored, "선생님이 수업을 잠시 멈췄어요.");
-  const peer = r.roster.find((x) => x.id === b.sid);
+
   if (t && a === "extend" && peer && c.stage === 1) {
-    (c.extraTime ??= {})[peer.id] = (c.extraTime?.[peer.id] || 0) + 300;
+    (c.extraTime ??= {})[peer.id] =
+      Math.max(
+        c.extraTime?.[peer.id] || 0,
+        c.end ? Math.floor((Date.now() - c.end) / 1000) : 0,
+      ) + 300;
     log("개인 시간 연장");
     return;
   }
@@ -447,7 +573,7 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (!t && a === "report" && c.stage >= 5 && mine) {
-    const idx = c.reviews.filter(
+    const idx = allNotes(c).filter(
       (x) => x.work === mine.id && x.by !== id && allowedReview(c, x),
     );
     const item = idx.find((x) => hashNote(x) === b.ref);
@@ -464,7 +590,18 @@ export function mutate(r: Room, id: string, b: any) {
     c.stage === 2 &&
     !c.finalists
   ) {
-    const scores = grade(c);
+    const { results: scores, n, selected } = qualify(c);
+    if ((c.qualWeight ?? 100) < 100)
+      check(
+        c.works
+          .filter((w) => w.approved)
+          .every((w) =>
+            c.reviews.some(
+              (v) => v.work === w.id && v.by === "teacher" && !v.invalid,
+            ),
+          ),
+        "예선에 교사 점수를 반영하려면 모든 작품의 교사 심사를 마쳐 주세요.",
+      );
     check(
       scores.length >= 3 && scores.every((s) => s.received > 0),
       "3편 이상, 각 작품에 친구 심사가 필요해요.",
@@ -481,14 +618,29 @@ export function mutate(r: Room, id: string, b: any) {
       ),
       "예선 심사를 마쳐 주세요.",
     );
-    backup(c);
-    const n = Math.max(2, Math.ceil(scores.length / 3));
-    c.finalists = scores
-      .filter((x) => x.percent >= scores[n - 1].percent)
-      .map((x) => x.work);
+    let chosen = selected;
+    if (c.tieRule === "교사 선택" && selected.length > n) {
+      const sure = scores
+        .filter((x) => x.percent > scores[n - 1].percent)
+        .map((x) => x.work);
+      const picks = z
+        .array(str)
+        .max(50)
+        .parse(b.picks || []);
+      check(
+        new Set(picks).size === n &&
+          picks.length === n &&
+          picks.every((k) => selected.includes(k)) &&
+          sure.every((k) => picks.includes(k)),
+        "동점자 중 결선 진출작을 선택해 주세요.",
+      );
+      chosen = picks;
+    }
+    backup(c, r.keep);
+    c.finalists = chosen;
     c.scratch = {};
-    c.preliminary = c.reviews.filter((x) => x.by !== "teacher");
-    c.reviews = c.reviews.filter((x) => x.by === "teacher");
+    c.preliminary = c.reviews.map((x) => ({ ...x, roundLabel: "예선" }));
+    c.reviews = [];
     c.votes = {};
     c.tasks = Object.fromEntries(
       r.roster
@@ -505,8 +657,8 @@ export function mutate(r: Room, id: string, b: any) {
     log("결선 시작");
     return;
   }
-  if (t && a === "rebalance" && [2, 3].includes(c.stage)) {
-    reassign(c, r, b.sid);
+  if (t && a === "rebalance" && c.stage === 2) {
+    c.tasks = balanced(c, r);
     log("미완료 심사 정리");
     return;
   }
@@ -515,6 +667,7 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (t && a === "next") {
+    check(b.stage === c.stage && c.stage < 6, "현재 단계를 다시 확인하세요.");
     check(
       !(c.stage === 2 && c.format === "예선·결선" && !c.finalists),
       "결선을 먼저 시작하세요.",
@@ -526,8 +679,32 @@ export function mutate(r: Room, id: string, b: any) {
       ),
       "추가 제출작을 확인하세요.",
     );
-    backup(c);
-    check(b.stage === c.stage && c.stage < 6, "현재 단계를 다시 확인하세요.");
+    if (c.stage === 2)
+      check(
+        !pending(c).missing.length,
+        "진행 중인 심사를 완료하거나 미완료 제외를 선택하세요.",
+      );
+    if (
+      c.stage === 4 ||
+      (c.stage === 2 && friendly(c)) ||
+      (c.stage === 3 && c.purpose === "성장")
+    ) {
+      const p = pending(c);
+      check(!p.need.length, "승인 대기 또는 신고된 평을 먼저 검토하세요.");
+      check(
+        !p.gaps.length || b.allowGaps === true,
+        "공개할 피드백이 부족한 작품이 있어요. 확인 후 진행하세요.",
+      );
+    }
+    backup(c, r.keep);
+    if (c.stage === 2 && friendly(c)) {
+      c.ranks = [];
+      c.awards = {};
+      c.stage = 6;
+      log("감상 나눔");
+      return;
+    }
+
     if (!c.stage) {
       c.end = Date.now() + c.remaining * 1000;
       c.start = "";
@@ -540,7 +717,13 @@ export function mutate(r: Room, id: string, b: any) {
         "누락된 심사가 있습니다. 미완료 심사를 보완해 주세요.",
       );
       c.ranks = ranks;
-      c.awards = suggestions(c);
+      c.awards = c.purpose === "성장" ? {} : suggestions(c);
+      if (c.purpose === "성장") {
+        check(!pending(c).need.length, "승인 대기인 평을 확인하세요.");
+        c.stage = 6;
+        log("성장 기록");
+        return;
+      }
     }
     if (c.stage === 4)
       check(
@@ -552,8 +735,17 @@ export function mutate(r: Room, id: string, b: any) {
   }
   if (t && a === "back") {
     check(c.stage > 0 && b.stage === c.stage);
-    backup(c);
+    backup(c, r.keep);
+    if (c.stage === 6 && (friendly(c) || c.purpose === "성장")) {
+      c.stage = friendly(c) ? 2 : 3;
+      c.ranks = [];
+      return;
+    }
     if (c.stage === 2) {
+      check(
+        !c.finalists,
+        "결선 시작 전으로 돌아가려면 자동 백업을 복원하세요.",
+      );
       c.end = Date.now() + c.minutes * 60000;
       c.remaining = c.minutes * 60;
     }
@@ -569,8 +761,7 @@ export function mutate(r: Room, id: string, b: any) {
       !Object.keys(c.tasks).length,
       "배정된 심사를 보호하기 위해 심사를 시작한 대회의 기준은 바꿀 수 없습니다.",
     );
-    const o = spec.parse(b.options);
-    newContest(o);
+    const o = spec.parse(newContest(b.options));
     check(
       c.works.every(
         (w) =>
@@ -585,6 +776,11 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (t && a === "clock" && c.stage === 1) {
+    if (c.end && c.end < Date.now() && c.extraTime) {
+      const elapsed = Math.floor((Date.now() - c.end) / 1000);
+      for (const k of Object.keys(c.extraTime))
+        c.extraTime[k] = Math.max(0, c.extraTime[k] - elapsed);
+    }
     c.remaining = left(c) + (b.more ? 300 : 0);
     c.end = c.end && !b.more ? 0 : Date.now() + c.remaining * 1000;
     return;
@@ -625,8 +821,21 @@ export function mutate(r: Room, id: string, b: any) {
         !b.refuse || !c.reviews.some((x) => x.work === w.id),
         "이미 심사가 있는 작품은 원본을 유지합니다.",
       );
+      if (b.refuse) {
+        check(
+          !c.finalists && !c.preliminary?.some((v) => v.work === w.id),
+          "예선이 끝난 작품은 반환할 수 없습니다.",
+        );
+        for (const k of Object.keys(c.tasks))
+          c.tasks[k] = c.tasks[k].filter((id) => id !== w.id);
+        for (const key of Object.keys(c.scratch || {}))
+          if (key.endsWith("/" + w.id)) delete c.scratch![key];
+        if (c.featured === w.id) c.featured = "";
+        for (const k of Object.keys(c.votes || {}))
+          if (c.votes![k] === w.id) delete c.votes![k];
+      }
       w.approved = !b.refuse;
-      if (c.stage > 1 && w.approved) addLate(c, r, w);
+      if (c.stage > 1 && w.approved) addLate(c, r, w, !!b.teacherOnly);
       w.submitted = !b.refuse;
     }
     return;
@@ -772,6 +981,7 @@ export function mutate(r: Room, id: string, b: any) {
         work?.approved &&
         (t || c.tasks[id]?.includes(work.id)),
     );
+
     const readOnly = c.format === "감상 중심" && !t;
     const marks = readOnly ? [] : z.array(num(200)).parse(b.marks);
     const maxima = readOnly
@@ -794,16 +1004,18 @@ export function mutate(r: Room, id: string, b: any) {
     const flag = [
       bad.test(note) && "표현 확인",
       reviews.some((x) => x.note === note) && "반복 문구",
-      reviews.length >= 3 &&
+      !readOnly &&
+        reviews.length >= 3 &&
         reviews.every((x) => x.points === points) &&
         "같은 점수",
       !t && b.seconds < 5 && "읽기 시간",
-      (!points || points === maximum(c, t)) && "점수 확인",
+      !readOnly && (!points || points === maximum(c, t)) && "점수 확인",
     ]
       .filter(Boolean)
       .join(" · ");
     c.reviews = c.reviews.filter((x) => x.by !== id || x.work !== work.id);
     if (c.scratch) delete c.scratch[id + "/" + work.id];
+    if (t) c.deferred = c.deferred?.filter((k) => k !== work.id);
     c.reviews.push({
       by: id,
       work: work.id,
@@ -812,8 +1024,11 @@ export function mutate(r: Room, id: string, b: any) {
       flag,
       points,
       invalid: false,
+      roundLabel: c.finalists ? "결선" : undefined,
       hidden:
-        bad.test(note) || bad.test(clean(b.improve, 300)) || !!prior?.hidden,
+        bad.test(note) ||
+        bad.test(clean(b.improve, 300)) ||
+        (!!prior?.hidden && !prior?.request),
       approved: t && !prior?.hidden,
       locked: prior?.locked,
       history: prior
@@ -828,8 +1043,25 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (t && a === "moderate" && c.stage >= 2) {
-    const rev = c.reviews.find((x) => x.work === b.work && x.by === b.by);
+    const rev = (b.qual ? c.preliminary : c.reviews)?.find(
+      (x) => x.work === b.work && x.by === b.by,
+    );
     check(rev);
+    if (b.resolve) {
+      rev.report = "";
+      rev.hidden = true;
+      rev.locked = true;
+      return;
+    }
+    if (b.rewrite) {
+      check(!b.qual && c.stage === 2);
+      rev.request = clean(b.rewrite, 180);
+      rev.invalid = true;
+      rev.locked = false;
+      rev.hidden = true;
+      rev.approved = false;
+      return;
+    }
     if (b.unlock) {
       check(c.stage === 2);
       rev.locked = false;
@@ -843,14 +1075,14 @@ export function mutate(r: Room, id: string, b: any) {
         rev.report = "";
       } else if (b.hide) rev.hidden = !rev.hidden;
       else {
-        check(c.stage < 4);
+        check(!b.qual && c.stage < 4);
         rev.invalid = !rev.invalid;
       }
     }
     log("심사 확인 " + b.work);
     return;
   }
-  if (t && a === "supplement" && [2, 3].includes(c.stage) && work?.approved) {
+  if (t && a === "supplement" && c.stage === 2 && work?.approved) {
     const tasks = c.tasks[b.sid];
     check(
       tasks?.includes(work.id) &&
@@ -859,7 +1091,13 @@ export function mutate(r: Room, id: string, b: any) {
     );
     const to = c.tasks[b.to];
     check(
-      to && !to.includes(work.id) && b.to !== work.author,
+      to &&
+        !to.includes(work.id) &&
+        b.to !== work.author &&
+        !r.roster.find((x) => x.id === b.to)?.absent &&
+        !c.reviews.some(
+          (v) => v.by === b.sid && v.work === work.id && !v.invalid,
+        ),
       "다른 심사위원을 골라 주세요.",
     );
     c.tasks[b.sid] = tasks.filter((k) => k !== work.id);
@@ -893,23 +1131,66 @@ export function mutate(r: Room, id: string, b: any) {
   }
   check(false, "이 단계에서는 사용할 수 없습니다.");
 }
-export function view(r: Room, id: string) {
+export function view(r: Room, id: string, focus = "") {
+  const summary = (c: Contest, person?: string) => ({
+    ...spec.parse(c),
+    id: c.id,
+    stored: c.stored,
+    summaryOnly: true,
+    created: c.created,
+    stage: c.stage,
+    end: 0,
+    remaining: 0,
+    judges: [],
+    tasks: {},
+    log: [],
+    extras: {},
+    reviews: [],
+    canUndo: false,
+    awards: person
+      ? Object.fromEntries(
+          c.works
+            .filter((w) => w.author === person)
+            .map((w) => [w.id, c.awards[w.id]]),
+        )
+      : c.awards,
+    awardsExtra: person ? { [person]: c.awardsExtra?.[person] } : c.awardsExtra,
+    ranks: c.ranks.filter(
+      (x) =>
+        !person || c.works.some((w) => w.author === person && w.id === x.work),
+    ),
+    works: c.works
+      .filter((w) => w.approved && (!person || w.author === person))
+      .map((w) => ({
+        id: w.id,
+        author: w.author,
+        pen: w.pen,
+        title: w.title,
+        body: "",
+        picture: "",
+        approved: true,
+        submitted: true,
+        prompt: w.prompt,
+        totals: {
+          ...units(w.revision || w.body),
+          revised: !!w.revision && w.body !== w.revision,
+          reviews: allNotes(c).filter((v) => v.by === w.author && !v.invalid)
+            .length,
+        },
+      })),
+  });
   if (id === "teacher")
     return {
       ...r,
-      contests: r.contests.map(({ checkpoint, scratch, ...c }) =>
-        c.stored
-          ? {
-              ...c,
-              reviews: [],
-              works: [],
-              tasks: {},
-              preliminary: undefined,
-              ranks: [],
-              log: [],
-              canUndo: false,
-            }
+      contests: r.contests.map(({ checkpoint, earlier, scratch, ...c }) =>
+        c.stored || (!!focus && c.id !== focus && c.stage === 6)
+          ? summary(c)
           : {
+              points: checkpoint
+                ? [checkpoint, ...(earlier || [])].map(
+                    (x) => x.savedAt || c.savedAt || 0,
+                  )
+                : [],
               ...c,
               scratch: Object.fromEntries(
                 Object.entries(scratch || {}).filter(([k]) =>
@@ -934,14 +1215,19 @@ export function view(r: Room, id: string) {
         help: s.help,
         message: s.message,
         bio: s.bio,
+        goalText: s.goalText,
         consent: s.consent,
       },
     ],
     contests: r.contests
-      .filter((c) => !c.stored && (c.stage || c.start))
-      .map((c) => {
+      .filter((c) => c.stage || c.start)
+      .map((c): any => {
+        if (c.stored || (focus && c.id !== focus && c.stage === 6))
+          return summary(c, id);
         const mine = c.works.find((w) => w.author === id);
-        const tasks = c.tasks[id] || [];
+        const tasks = (c.tasks[id] || []).filter((k) =>
+          c.works.some((w) => w.id === k && w.approved),
+        );
         const show = c.stage >= 5;
         const options = spec.parse(c);
         return {
@@ -998,7 +1284,7 @@ export function view(r: Room, id: string) {
                   ]
                 : [],
           ),
-          reviews: c.reviews.flatMap((v): any[] =>
+          reviews: (show ? allNotes(c) : c.reviews).flatMap((v): any[] =>
             v.by === id
               ? [
                   {
@@ -1012,6 +1298,7 @@ export function view(r: Room, id: string) {
                 ? [
                     {
                       note: v.note,
+                      roundLabel: v.roundLabel,
                       quote: v.quote,
                       improve: v.improve,
                       ref: hashNote(v),

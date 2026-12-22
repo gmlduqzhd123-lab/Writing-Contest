@@ -30,9 +30,26 @@ import {
   Eye,
   Camera,
 } from "lucide-react";
-import { formats, formatOptions, lessons } from "../lib/lessons";
+import {
+  durations,
+  timedLesson,
+  descriptor,
+  formats,
+  formatOptions,
+  lessons,
+} from "../lib/lessons";
 import { combine, divide, applyParts } from "../lib/parts";
-import { limits, timeLeft, allowedReview } from "../lib/model";
+import {
+  pending as checkStage,
+  balanced,
+  allNotes,
+  qualify,
+  reviewGroup,
+  friendly,
+  limits,
+  timeLeft,
+  allowedReview,
+} from "../lib/model";
 import { get, set, del, keys, delMany } from "idb-keyval";
 import QRCode from "qrcode";
 import { preset, prompts, titles, topics } from "../lib/catalog";
@@ -74,6 +91,7 @@ const useApp = () =>
     send: (a: string, o?: any) => Promise<any>;
     pick: (cid: string, t: string) => void;
     msg: (s: string) => void;
+    guard: { current: null | (() => Promise<boolean>) };
   };
 async function request(action: string, v: any = {}) {
   const res = await fetch("/api", {
@@ -447,6 +465,7 @@ export default function App() {
     [message, msg] = state(""),
     [busy, wait] = state(false),
     [guide, help] = state(false);
+  const guard = useRef<null | (() => Promise<boolean>)>(null);
   const syncTag = useRef(""),
     rev = useRef(0),
     r = data.room!,
@@ -454,15 +473,28 @@ export default function App() {
   const latestRoom = useRef(r);
   latestRoom.current = r;
   function go(v) {
-    if (
-      v !== "home" &&
-      ["student", "class", "manage"].includes(v) &&
-      document.querySelector('[data-saving="true"]') &&
-      !confirm(
-        "서버에 저장 중입니다. 이 기기에 남은 임시 저장본으로 이어서 쓸까요?",
-      )
-    )
+    if (guard.current && tab !== v) {
+      const flush = guard.current;
+      void flush().then((ok) => {
+        if (ok && guard.current === flush) {
+          guard.current = null;
+          go(v);
+        } else if (!ok)
+          msg(
+            "저장하지 못했어요. 연결을 확인한 뒤 다시 시도하거나 원고를 내려받으세요.",
+          );
+      });
       return;
+    }
+    if (v === "book" && r?.contests.some((x) => x.summaryOnly && !x.stored)) {
+      send("read").then((d) => {
+        if (d) {
+          setTab("book");
+          window.scrollTo(0, 0);
+        }
+      });
+      return;
+    }
     if (v === "board") msg("");
     setTab(v);
     window.scrollTo(0, 0);
@@ -471,13 +503,23 @@ export default function App() {
     choose(k);
     go(t);
   }
-  async function login(a, v = {}) {
+  async function login(a, v = {}, forced = false) {
+    if (
+      a === "logout" &&
+      !forced &&
+      guard.current &&
+      !(await guard.current())
+    ) {
+      msg("저장하지 못했어요. 임시 저장을 다시 누르거나 원고를 내려받으세요.");
+      return;
+    }
     wait(true);
     rev.current++;
     syncTag.current = "";
     try {
       const d = await request(a, v);
       if (a === "logout" || a === "eraseAccount") {
+        guard.current = null;
         await clearDevice();
         setData({});
         choose("");
@@ -492,7 +534,11 @@ export default function App() {
         go(d.student ? "student" : d.room ? "class" : "classes");
       }
     } catch (e: any) {
-      msg(e.message);
+      msg(
+        /[가-힣]/.test(e.message)
+          ? e.message
+          : "연결을 확인한 뒤 다시 시도해 주세요.",
+      );
     } finally {
       wait(false);
     }
@@ -508,6 +554,16 @@ export default function App() {
         cid: c?.id,
         ...v,
         tag: baseTag,
+        focus: [
+          "manage",
+          "write",
+          "review",
+          "judge",
+          "reflect",
+          "board",
+        ].includes(tab)
+          ? cid
+          : "",
       });
       if (d.patch) d.room = combine(applyParts(divide(baseRoom), d.patch));
       if (tick === rev.current && d.tag) syncTag.current = d.tag;
@@ -519,7 +575,11 @@ export default function App() {
       if (a === "create") pick(d.room.contests[0].id, "manage");
       return d;
     } catch (e: any) {
-      msg(e.message);
+      msg(
+        /[가-힣]/.test(e.message)
+          ? e.message
+          : "연결을 확인한 뒤 다시 시도해 주세요.",
+      );
       return null;
     }
   }
@@ -561,7 +621,20 @@ export default function App() {
       const stamp = rev.current;
       loading = true;
       try {
-        const d = await request("sync", { code: r.code, tag: syncTag.current });
+        const d = await request("sync", {
+          code: r.code,
+          tag: syncTag.current,
+          focus: [
+            "write",
+            "review",
+            "judge",
+            "reflect",
+            "board",
+            "manage",
+          ].includes(tab)
+            ? cid
+            : "",
+        });
         if (!closed && stamp === rev.current) {
           syncTag.current = d.tag;
           version = d.rev;
@@ -575,7 +648,7 @@ export default function App() {
         if (closed || stamp !== rev.current) return;
         if (/입장|권한|로그인/.test(e.message)) {
           msg("접속이 종료되었습니다.");
-          await login("logout");
+          await login("logout", {}, true);
         } else msg("연결을 확인하고 있어요.");
       } finally {
         loading = false;
@@ -606,7 +679,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", watch);
       window.removeEventListener("online", watch);
     };
-  }, [r?.code, tab]);
+  }, [r?.code, tab, cid]);
   effect(() => {
     const warn = (e: BeforeUnloadEvent) => {
       if (document.querySelector('[data-saving="true"]')) {
@@ -629,7 +702,16 @@ export default function App() {
     );
   return (
     <Ctx.Provider
-      value={{ r, c, id: data.student || "teacher", go, pick, send, msg }}
+      value={{
+        r,
+        c,
+        id: data.student || "teacher",
+        go,
+        pick,
+        send,
+        msg,
+        guard,
+      }}
     >
       {tab !== "board" && (
         <header>
@@ -643,7 +725,14 @@ export default function App() {
             <nav>
               {data.teacher && r && (
                 <button
-                  onClick={() => {
+                  onClick={async () => {
+                    if (guard.current) {
+                      if (!(await guard.current())) {
+                        msg("채점 저장을 확인하세요.");
+                        return;
+                      }
+                      guard.current = null;
+                    }
                     setData({ ...data, room: undefined });
                     go("classes");
                   }}
@@ -656,7 +745,11 @@ export default function App() {
                 <span>사용법</span>
               </button>
               {(data.teacher || data.student) && (
-                <button aria-label="로그아웃" onClick={() => login("logout")}>
+                <button
+                  disabled={busy}
+                  aria-label="로그아웃"
+                  onClick={() => login("logout")}
+                >
                   <LogOut size={18} />
                 </button>
               )}
@@ -816,47 +909,137 @@ function Dashboard() {
 }
 function Progress() {
   const { r, id } = useApp();
+  const [period, choose] = state("전체");
+  const terms = Array.from(new Set(r.contests.map((c) => c.term || "미지정")));
+  const entries = r.contests.filter(
+    (c) => period === "전체" || (c.term || "미지정") === period,
+  );
+  const summary = entries
+    .filter((c) => c.stage >= 5)
+    .map((c) => {
+      const complete = c.works.filter((w) => w.approved),
+        count = complete.length;
+      return [
+        c.name + (c.stored ? " · 보관" : ""),
+        count + "편",
+        round(
+          sum(
+            complete.map(
+              (w) => w.totals?.chars ?? units(w.revision || w.body).chars,
+            ),
+          ) / Math.max(1, count),
+        ) + "자",
+        friendly(c)
+          ? "감상"
+          : round(
+              sum(c.ranks.map((a) => a.percent)) / Math.max(1, c.ranks.length),
+            ) + "점",
+        complete.filter(
+          (w) => w.totals?.revised || (w.revision && w.revision !== w.body),
+        ).length + "편",
+      ];
+    });
   return (
     <section className="panel">
+      <div className="between">
+        <select
+          aria-label="학기별 성장 기록"
+          value={period}
+          onChange={(e) => choose(e.target.value)}
+        >
+          {["전체", ...terms].map((k) => (
+            <option key={k}>{k}</option>
+          ))}
+        </select>
+        {id === "teacher" && !!summary.length && (
+          <button
+            onClick={() =>
+              printPages("학급 성장 기록", [
+                [
+                  r.name + " · " + period,
+                  "대회 / 제출 / 평균 분량 / 평균 점수 / 고쳐쓰기",
+                  ...summary.map((x) => x.join(" · ")),
+                  ...r.roster.map(
+                    (s) => s.name + " · " + (s.goalText || "목표 작성 전"),
+                  ),
+                ],
+              ])
+            }
+          >
+            학급 성장 분석 인쇄
+          </button>
+        )}
+      </div>
+      {id === "teacher" && !!summary.length && (
+        <details>
+          <summary>학급 전체 변화</summary>
+          <p>대회 / 제출 / 평균 분량 / 평균 점수 / 고쳐쓰기</p>
+          {summary.map((x, i) => (
+            <p className="item" key={i}>
+              {x.join(" · ")}
+            </p>
+          ))}
+        </details>
+      )}
       {r.roster.map((s) => {
-        const rows = r.contests
+        const rows = entries
           .slice()
           .reverse()
           .flatMap((t) => {
             const w = t.works.find((w) => w.author === s.id);
             const a = t.ranks.find((x) => x.work === w?.id);
-            return w && a ? [{ t, w, a }] : [];
+            return w?.approved && (a || (friendly(t) && t.stage === 6))
+              ? [{ t, w, a: a || { percent: 0 } }]
+              : [];
           });
         return (
           <details key={s.id}>
             <summary>
-              {s.name} · {rows.length}편 ·{" "}
-              {sum(
-                rows.map(
-                  ({ t, w }) =>
-                    t.reward *
-                    (Number(!!t.awards[w.id]) +
-                      Number(!!t.awardsExtra?.[s.id])),
-                ),
+              {s.name} · {rows.length}편{" "}
+              {rows.some(({ t }) => !t.purpose || t.purpose === "대회") && (
+                <>
+                  {" "}
+                  ·{" "}
+                  {sum(
+                    rows.map(
+                      ({ t, w }) =>
+                        t.reward *
+                        (Number(!!t.awards[w.id]) +
+                          Number(!!t.awardsExtra?.[s.id])),
+                    ),
+                  )}
+                  {r.unit}
+                </>
               )}
-              {r.unit}
             </summary>
             <p>
-              총 {sum(rows.map((x) => units(x.w.body).chars))}자 · 심사{" "}
+              총{" "}
               {sum(
                 rows.map(
-                  (x) => x.t.reviews.filter((v) => v.by === s.id).length,
+                  (x) =>
+                    x.w.totals?.chars ?? units(x.w.revision || x.w.body).chars,
+                ),
+              )}
+              자 · 심사{" "}
+              {sum(
+                rows.map(
+                  (x) =>
+                    x.w.totals?.reviews ??
+                    allNotes(x.t).filter((v) => v.by === s.id && !v.invalid)
+                      .length,
                 ),
               )}
               건
             </p>
-            <Portfolio rows={rows} student={s} />
+            <Portfolio rows={rows} student={s} period={period} />
             {rows.map(({ t, w, a }, i) => {
               const prev = rows
                 .slice(0, i)
                 .reverse()
                 .find(
                   (x) =>
+                    !friendly(x.t) &&
+                    !friendly(t) &&
                     JSON.stringify(x.t.rubric) === JSON.stringify(t.rubric) &&
                     t.weight === x.t.weight &&
                     t.method === x.t.method,
@@ -864,20 +1047,24 @@ function Progress() {
               return (
                 <div className="item" key={t.id}>
                   <b>
-                    {t.name} · {w.title}
+                    {t.term} {t.name} · {w.title} {t.stored && "· 보관함"}
                   </b>
-                  <progress max={100} value={a.percent} />
+                  {!friendly(t) && <progress max={100} value={a.percent} />}
                   <span>
-                    {a.percent}점{" "}
+                    {friendly(t) ? "감상 나눔" : a.percent + "점"}{" "}
                     {prev &&
                       " · 이전 대비 " +
                         (a.percent >= prev.a.percent ? "+" : "") +
                         round(a.percent - prev.a.percent)}{" "}
-                    {t.awards[w.id]} {t.awardsExtra?.[s.id]} ·{" "}
-                    {(Number(!!t.awards[w.id]) +
-                      Number(!!t.awardsExtra?.[s.id])) *
-                      t.reward}
-                    {r.unit}
+                    {(!t.purpose || t.purpose === "대회") && (
+                      <>
+                        {t.awards[w.id]} {t.awardsExtra?.[s.id]} ·{" "}
+                        {(Number(!!t.awards[w.id]) +
+                          Number(!!t.awardsExtra?.[s.id])) *
+                          t.reward}
+                        {r.unit}
+                      </>
+                    )}
                   </span>
                 </div>
               );
@@ -909,6 +1096,46 @@ function Roster() {
         <summary>
           학년 말 자료 정리 · 사진 {r.uploads?.length || 0}/600장
         </summary>
+        <div className="hint stack">
+          <b>
+            저장소 현황 · 대회 {r.contests.length}개 · 보관{" "}
+            {r.contests.filter((x) => x.stored).length}개
+          </b>
+          <label>
+            대회별 복원 지점{" "}
+            <select
+              value={r.keep || 2}
+              onChange={(e) => {
+                const value = +e.target.value;
+                if (
+                  value >= (r.keep || 2) ||
+                  confirm("오래된 복원 지점부터 지울까요?")
+                )
+                  send("keep", { value });
+              }}
+            >
+              {[1, 2, 3].map((n) => (
+                <option key={n} value={n}>
+                  {n}개
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            onClick={async () => {
+              if (
+                confirm(
+                  "새로 올린 지 하루가 지난 미사용 사진을 최대 30장까지 정리합니다. 작품과 백업에 포함된 사진은 유지합니다.",
+                )
+              ) {
+                const d = await send("tidy");
+                if (d) alert(d.removed + "장을 정리했습니다.");
+              }
+            }}
+          >
+            미사용 사진 정리
+          </button>
+        </div>
         <p>
           결과표와 동의한 작품을 내려받고 입장 종료일을 정하세요. 학급 보관 시
           학생 접속이 중단됩니다. 보관 기한이 끝나면 학급을 삭제하세요.
@@ -1083,12 +1310,143 @@ function Editor({ tab }: { tab: string }) {
       <div className="split">
         <section className="panel stack">
           <h3>01　대회 양식</h3>
+          <div className="hint stack">
+            <b>{r.grade}학년 · 수업 시간으로 시작</b>
+            <div className="row">
+              {durations.map(([n]) => (
+                <button
+                  key={n}
+                  className={o.planMinutes === n ? "dark" : ""}
+                  onClick={() =>
+                    patch({
+                      ...timedLesson(r.grade, n, o.kind),
+                      purpose: "대회",
+                    })
+                  }
+                >
+                  {n}분
+                </button>
+              ))}
+              <button onClick={() => patch({ planMinutes: 0 })}>
+                직접 설정
+              </button>
+            </div>
+            {o.planMinutes ? (
+              durations
+                .filter((x) => x[0] === o.planMinutes)
+                .map(([n, w, p, g]) => (
+                  <small key={n}>
+                    추천 배분 · 글쓰기 {w}분 / 읽기 {p}분 / 정리 {g}분 · 아래
+                    값을 바꿀 수 있어요.
+                  </small>
+                ))
+            ) : (
+              <small>
+                기존 대회 양식은 80분 글쓰기와 전원 심사로 시작합니다.
+              </small>
+            )}
+            <Field label="운영 방식">
+              <Select
+                items={["대회", "감상 나눔", "성장"]}
+                value={o.purpose || "대회"}
+                set={(purpose) =>
+                  patch({
+                    purpose,
+                    ...formatOptions(
+                      purpose === "대회" ? "기본 심사" : "감상 중심",
+                    ),
+                    reflectionRequired: purpose === "성장",
+                  })
+                }
+              />
+            </Field>
+            {o.purpose === "성장" && (
+              <>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={!friendly(o)}
+                    onChange={(e) =>
+                      patch(
+                        formatOptions(
+                          e.target.checked ? "기본 심사" : "감상 중심",
+                        ),
+                      )
+                    }
+                  />
+                  개인 점수 기록
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={!!o.reflectionRequired}
+                    onChange={(e) =>
+                      patch({ reflectionRequired: e.target.checked })
+                    }
+                  />
+                  보관 전 고쳐쓰기 필수
+                </label>
+              </>
+            )}
+            {o.purpose && o.purpose !== "대회" && (
+              <small>
+                순위와 시상 없이 피드백을 나누고 고쳐 씁니다.{" "}
+                {friendly(o)
+                  ? "점수 입력도 생략합니다."
+                  : "교사 채점 후 본인에게만 점수를 보여 줍니다."}
+              </small>
+            )}
+            <Field label="학년도와 학기">
+              <input
+                value={o.term ?? ""}
+                maxLength={30}
+                placeholder="예) 2027학년도 1학기"
+                onChange={(e) => patch({ term: e.target.value })}
+              />
+            </Field>
+            <Field label="학생 글쓰기 도움">
+              <select
+                value={o.support ?? 4}
+                onChange={(e) => patch({ support: +e.target.value })}
+              >
+                {[
+                  "끄기",
+                  "글감 찾기까지",
+                  "첫 문장까지",
+                  "내용 늘리기까지",
+                  "스스로 점검까지",
+                ].map((l, i) => (
+                  <option key={i} value={i}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
           <div className="cols">
             {titles.map((name, i) => (
               <button
                 className={o.kind === i ? "primary" : ""}
                 key={name}
-                onClick={() => put(preset(i))}
+                onClick={() =>
+                  put({
+                    ...preset(i),
+                    ...(o.planMinutes
+                      ? timedLesson(r.grade, o.planMinutes, i)
+                      : {}),
+                    ...(o.purpose && o.purpose !== "대회"
+                      ? {
+                          ...formatOptions(
+                            friendly(o) ? "감상 중심" : "기본 심사",
+                          ),
+                          purpose: o.purpose,
+                          reflectionRequired: o.reflectionRequired,
+                        }
+                      : {}),
+                    term: o.term,
+                    support: o.support,
+                  })
+                }
               >
                 {name}
               </button>
@@ -1237,14 +1595,44 @@ function Editor({ tab }: { tab: string }) {
         </section>
         <section className="panel stack">
           <h3>03　심사 방식</h3>
-          <Field label="수업 모드">
-            <Select
-              items={formats}
-              value={o.format || formats[0]}
-              set={(f) => patch(formatOptions(f))}
+          {(!o.purpose || o.purpose === "대회") && (
+            <Field label="수업 모드">
+              <Select
+                items={formats}
+                value={o.format || formats[0]}
+                set={(f) => patch({ ...formatOptions(f), qualWeight: 100 })}
+              />
+            </Field>
+          )}
+          <Estimate o={o} r={r} />
+          {o.format === "예선·결선" && (
+            <div className="hint stack">
+              <Field label="예선 친구 점수 비중 (%) · 기본 100">
+                <Num
+                  value={o.qualWeight ?? 100}
+                  set={(v) => patch({ qualWeight: v })}
+                />
+              </Field>
+              <small>
+                교사 점수가 포함되면 전체 채점 후 결선으로 넘어갑니다. 아래
+                비중은 결선용입니다.
+              </small>
+              <Field label="예선 동점 처리">
+                <Select
+                  items={["공동 진출", "교사 선택"]}
+                  value={o.tieRule || "공동 진출"}
+                  set={(v) => patch({ tieRule: v })}
+                />
+              </Field>
+            </div>
+          )}
+          <Field label="친구 평 최소 공개 건수 (0은 끄기)">
+            <Num
+              value={o.minNotes ?? 1}
+              max={10}
+              set={(v) => patch({ minNotes: v })}
             />
           </Field>
-          <Estimate o={o} r={r} />
           <Field label="시간과 분량">
             <Select
               value={o.policy || "자율형"}
@@ -1270,11 +1658,13 @@ function Editor({ tab }: { tab: string }) {
             "goal",
             2500,
           )}
-          <Select
-            value={o.judging}
-            set={(v) => patch({ judging: v, format: "직접 설정" })}
-            items={judging}
-          />
+          {(!o.purpose || o.purpose === "대회") && o.format !== "예선·결선" && (
+            <Select
+              value={o.judging}
+              set={(v) => patch({ judging: v, format: "직접 설정" })}
+              items={judging}
+            />
+          )}
           {o.judging === judging[2] &&
             numerical("학생당 심사할 친구 작품 수", "count", 49)}
           {o.judging === judging[3] && (
@@ -1296,14 +1686,20 @@ function Editor({ tab }: { tab: string }) {
               ))}
             </div>
           )}
-          <Field label="점수 계산">
-            <Select
-              value={o.method}
-              items={methods}
-              set={(v) => patch({ method: v })}
-            />
-          </Field>
-          {o.format === "감상 중심" ? (
+          {(!o.purpose || o.purpose === "대회") &&
+            o.format !== "예선·결선" &&
+            o.format !== "감상 중심" && (
+              <Field label="점수 계산">
+                <Select
+                  value={o.method}
+                  items={methods}
+                  set={(v) => patch({ method: v })}
+                />
+              </Field>
+            )}
+          {friendly(o) ? (
+            <p>친구에게 한 줄 평만 전해요.</p>
+          ) : o.format === "감상 중심" ? (
             <p>학생은 한 줄 평만 쓰고 교사가 채점합니다.</p>
           ) : o.method === methods[1] ? (
             <p>친구 점수 합계 + 교사 200점 (혼합 심사)</p>
@@ -1317,6 +1713,10 @@ function Editor({ tab }: { tab: string }) {
           <label>
             <input
               type="checkbox"
+              disabled={
+                o.format === "예선·결선" ||
+                (!!o.purpose && o.purpose !== "대회")
+              }
               checked={o.self}
               onChange={(e) => patch({ self: e.target.checked })}
             />{" "}
@@ -1428,6 +1828,58 @@ function Manage() {
   const assigned = Object.values(c.tasks).flat().length,
     done = c.reviews.filter((v) => v.by !== "teacher" && !v.invalid).length;
   const ranks = grade(c);
+  const [picks, selectPicks] = state<string[]>([]);
+  const gate = checkStage(c);
+  const qualifying = n === 2 && c.format === "예선·결선" && !c.finalists;
+  const final = qualifying ? qualify(c) : null;
+  const tied =
+    !!final && c.tieRule === "교사 선택" && final.selected.length > final.n;
+  const noPrize = !!c.purpose && c.purpose !== "대회";
+  const publishing =
+    n === 4 || (n === 2 && friendly(c)) || (n === 3 && noPrize);
+  const jump = (q: string) => {
+    const target = document.querySelector(q);
+    if (target instanceof HTMLDetailsElement) target.open = true;
+    target?.scrollIntoView({ block: "start" });
+  };
+  function nextStage() {
+    if (n === 1 && pending.length) {
+      msg("승인 대기 작품을 먼저 확인하세요.");
+      jump(".worksHeading");
+      return;
+    }
+    if (
+      n === 1 &&
+      r.roster.some(
+        (s) =>
+          !s.absent && !c.works.some((w) => w.author === s.id && w.submitted),
+      ) &&
+      !confirm("미제출 학생은 심사에서 제외됩니다. 계속할까요?")
+    )
+      return;
+    if (n === 2 && gate.missing.length) {
+      msg("미완료 심사를 확인하세요.");
+      jump(".missingList");
+      return;
+    }
+    if (publishing && gate.need.length) {
+      msg("승인 대기 또는 신고된 평을 먼저 확인하세요.");
+      jump(".audit");
+      return;
+    }
+    if (
+      publishing &&
+      gate.gaps.length &&
+      !confirm(
+        "공개할 친구 평이 부족한 작품이 " +
+          gate.gaps.length +
+          "편입니다. 그대로 진행할까요?",
+      )
+    )
+      return;
+    if (n === 4 && !confirm("작가에게 점수와 상을 공개할까요?")) return;
+    send("next", { stage: n, allowGaps: publishing && !!gate.gaps.length });
+  }
   if (c.stored)
     return (
       <section className="panel">
@@ -1455,9 +1907,14 @@ function Manage() {
         </div>
       </div>
       <div className="steps">
-        {stages.map((s, i) => (
-          <span className={i === n ? "active" : ""} key={s}>
-            {i + 1} {s}
+        {(friendly(c)
+          ? [0, 1, 2, 6]
+          : noPrize
+            ? [0, 1, 2, 3, 6]
+            : [0, 1, 2, 3, 4, 5, 6]
+        ).map((i, order) => (
+          <span className={i === n ? "active" : ""} key={i}>
+            {order + 1} {i === 2 && friendly(c) ? "감상 나눔" : stages[i]}
           </span>
         ))}
       </div>
@@ -1486,32 +1943,22 @@ function Manage() {
                 이전 단계
               </button>
             )}
-            {n < 6 && (
+            {n < 6 && !qualifying && (
               <button
                 className="primary"
-                onClick={() => {
-                  if (
-                    (n !== 1 ||
-                      c.works.filter((w) => w.submitted).length >=
-                        r.roster.filter((x) => !x.absent).length ||
-                      confirm(
-                        "미제출 학생은 심사에서 제외됩니다. 계속할까요?",
-                      )) &&
-                    (n !== 4 || confirm("작가에게 점수와 상을 공개할까요?"))
-                  )
-                    send("next", { stage: n });
-                }}
+                disabled={c.suspended}
+                onClick={nextStage}
               >
-                {
-                  [
-                    "글쓰기 시작",
-                    "상호 심사 시작",
-                    "교사 심사로",
-                    "결과 확정",
-                    "시상식 공개",
-                    "되돌아보기 시작",
-                  ][n]
-                }{" "}
+                {publishing && noPrize
+                  ? "피드백 공개 · 되돌아보기"
+                  : [
+                      "글쓰기 시작",
+                      "상호 심사 시작",
+                      "교사 심사로",
+                      "결과 확정",
+                      "시상식 공개",
+                      "되돌아보기 시작",
+                    ][n]}{" "}
                 <ArrowRight size={17} />
               </button>
             )}
@@ -1524,30 +1971,44 @@ function Manage() {
             </button>
           )}
           {c.canUndo && (
-            <button
-              onClick={() => {
-                if (
-                  confirm(
-                    "단계 변경 직전으로 복원하면 이후 입력이 교체됩니다. 복원할까요?",
-                  )
-                )
-                  send("undo");
-              }}
-            >
-              자동 백업 복원 · {new Date(c.savedAt!).toLocaleTimeString("ko")}
-            </button>
+            <details>
+              <summary>자동 백업 복원 · {c.points?.length}개</summary>
+              {c.points?.map((at, index) => (
+                <button
+                  key={index}
+                  onClick={() => {
+                    if (confirm("선택한 시점 이후의 내용을 교체할까요?"))
+                      send("undo", { index });
+                  }}
+                >
+                  {new Date(at).toLocaleString("ko")}
+                </button>
+              ))}
+            </details>
           )}
           {n >= 5 && (
-            <button onClick={() => send("storeContest")}>
-              {c.stored ? "대회 보관 해제" : "대회 별도 보관"}
-            </button>
+            <button onClick={() => send("storeContest")}>대회 별도 보관</button>
           )}
-          {[2, 3].includes(n) && (
+          {n === 2 && (
             <button
               onClick={() => {
+                const next = balanced(c, r);
+                const changes = r.roster
+                  .map(
+                    (s) =>
+                      [s.name, c.tasks[s.id] || [], next[s.id] || []] as const,
+                  )
+                  .filter(([, a, b]) => a.join() !== b.join())
+                  .map(
+                    ([name, a, b]) =>
+                      name + " " + a.length + "편 → " + b.length + "편",
+                  );
+                if (!changes.length)
+                  return msg("현재 배정이 균형을 이루고 있습니다.");
                 if (
                   confirm(
-                    "미완료 심사를 다른 학생에게 배정하고 대체 인원이 없으면 가능한 범위에서 제외할까요?",
+                    "완료한 심사를 보존합니다. 다음과 같이 바꿀까요?\n" +
+                      changes.join("\n"),
                   )
                 )
                   send("rebalance");
@@ -1556,13 +2017,89 @@ function Manage() {
               미완료 일괄 재배정
             </button>
           )}
-          {n === 2 && c.format === "예선·결선" && !c.finalists && (
-            <button className="gold" onClick={() => send("finalRound")}>
-              결선 시작
-            </button>
+          {final && (
+            <details className="hint">
+              <summary>
+                결선 진출 미리 보기 · {final.selected.length}편
+                {tied ? " 중 " + final.n + "편 선택" : ""}
+              </summary>
+              {final.results.map((x) => (
+                <label key={x.work} className="item">
+                  <input
+                    type="checkbox"
+                    checked={
+                      tied
+                        ? picks.includes(x.work)
+                        : final.selected.includes(x.work)
+                    }
+                    disabled={!tied || !final.selected.includes(x.work)}
+                    onChange={(e) =>
+                      selectPicks(
+                        e.target.checked
+                          ? [...picks, x.work]
+                          : picks.filter((k) => k !== x.work),
+                      )
+                    }
+                  />
+                  {c.works.find((w) => w.id === x.work)?.title} · {x.percent}점{" "}
+                  {x.missing ? "(채점 중)" : ""}
+                </label>
+              ))}
+              <button
+                className="gold"
+                onClick={() => send("finalRound", { picks })}
+              >
+                결선 시작
+              </button>
+            </details>
           )}
           {c.finalists && <b>결선 {c.finalists.length}작품</b>}
         </div>
+        {n > 0 && n < 5 && (
+          <section className="checkpoint">
+            <div className="between">
+              <b>다음 단계 점검</b>
+              <small>{c.term}</small>
+            </div>
+            <div className="row">
+              <button onClick={() => jump(".live")}>
+                미제출{" "}
+                {
+                  r.roster.filter(
+                    (s) =>
+                      !s.absent &&
+                      !c.works.some((w) => w.author === s.id && w.submitted),
+                  ).length
+                }
+                명
+              </button>
+              <button onClick={() => jump(".worksHeading")}>
+                승인 대기 {pending.length}편
+              </button>
+              {n >= 2 && (
+                <>
+                  <button onClick={() => jump(".missingList")}>
+                    미완료 심사 {gate.missing.length}건
+                  </button>
+                  <button onClick={() => jump(".audit")}>
+                    미검토 평 {gate.need.length}건
+                  </button>
+                  <button onClick={() => jump(".audit")}>
+                    공개 평 부족 {gate.gaps.length}편
+                  </button>
+                </>
+              )}
+            </div>
+            {n === 2 && !!gate.missing.length && (
+              <small>
+                심사를 끝내거나 해당 학생의 미완료 항목을 확인해 주세요.
+              </small>
+            )}
+            {n === 3 && !!sum(ranks.map((x) => x.missing)) && (
+              <p>남은 평가 {sum(ranks.map((x) => x.missing))}건</p>
+            )}
+          </section>
+        )}
         <div className="stats">
           {[
             [
@@ -1576,7 +2113,15 @@ function Manage() {
               "교사 심사",
               c.reviews.filter((v) => v.by === "teacher").length + "편",
             ],
-            ["확인할 한 줄 평", c.reviews.filter((v) => v.flag).length + "건"],
+            [
+              "확인할 한 줄 평",
+              allNotes(c).filter(
+                (v) =>
+                  v.by !== "teacher" &&
+                  (v.report ||
+                    (!v.locked && (v.flag || (c.approveNotes && !v.approved)))),
+              ).length + "건",
+            ],
           ].map(([x, v]) => (
             <div key={x}>
               <small>{x}</small>
@@ -1644,12 +2189,12 @@ function Manage() {
               )}
             </>
           )}
-          {[2, 3].includes(n) && (
+          {!friendly(c) && [2, 3].includes(n) && (
             <button className="gold" onClick={() => go("judge")}>
               교사 채점하기
             </button>
           )}
-          {n >= 2 && (
+          {n >= 2 && !noPrize && (
             <button onClick={() => go("results")}>결과 분석 · 출력</button>
           )}
           {n >= 5 && <button onClick={() => go("book")}>작품집 만들기</button>}
@@ -1684,6 +2229,7 @@ function Manage() {
           </div>
         )}
       </div>
+      {n === 1 && [modes[2], modes[3]].includes(c.mode) && <PaperDesk />}
       <LivePanel />
       {c.featured && (
         <details className="panel">
@@ -1706,9 +2252,9 @@ function Manage() {
         </details>
       )}
       {n >= 2 && <ReviewAudit />}
-      {(n === 4 || n === 6) && <AwardLab />}
+      {!noPrize && (n === 4 || n === 6) && <AwardLab />}
       <div className="between">
-        <h2>작품 관리</h2>
+        <h2 className="worksHeading">작품 관리</h2>
         {[1, 2, 3].includes(n) && !!pending.length && (
           <button
             onClick={() => {
@@ -1733,6 +2279,19 @@ function Manage() {
                   {numberOf(w)}
                 </small>
                 <b>{w.title || "작성 중"}</b>
+                {(w.picture || w.paper || w.title.startsWith("종이 작품")) && (
+                  <select
+                    aria-label={w.title + " 배부 상태"}
+                    value={w.handoff || "준비"}
+                    onChange={(e) =>
+                      send("paperState", { work: w.id, value: e.target.value })
+                    }
+                  >
+                    {["준비", "배부", "회수"].map((n) => (
+                      <option key={n}>{n}</option>
+                    ))}
+                  </select>
+                )}
               </div>
               <div className="row">
                 <span className="tag">
@@ -1746,14 +2305,43 @@ function Manage() {
                   (n === 1 || ([2, 3].includes(n) && !w.approved)) && (
                     <>
                       {!w.approved && (
-                        <button onClick={() => send("approve", { work: w.id })}>
-                          승인
-                        </button>
+                        <>
+                          <button
+                            onClick={() => send("approve", { work: w.id })}
+                          >
+                            {n === 3 ? "교사 단독 승인" : "승인"}
+                          </button>
+                          {n === 2 &&
+                            c.format !== "예선·결선" &&
+                            !friendly(c) && (
+                              <button
+                                onClick={() =>
+                                  send("approve", {
+                                    work: w.id,
+                                    teacherOnly: true,
+                                  })
+                                }
+                              >
+                                교사 단독 승인
+                              </button>
+                            )}
+                        </>
                       )}
                       <button
-                        onClick={() =>
-                          send("approve", { work: w.id, refuse: true })
-                        }
+                        onClick={() => {
+                          const affected = Object.values(c.tasks).filter(
+                            (ids) => ids.includes(w.id),
+                          ).length;
+                          if (
+                            !affected ||
+                            confirm(
+                              "이 작품을 배정받은 " +
+                                affected +
+                                "명에게서 이 작품만 제외합니다. 돌려줄까요?",
+                            )
+                          )
+                            send("approve", { work: w.id, refuse: true });
+                        }}
                       >
                         돌려주기
                       </button>
@@ -1769,7 +2357,7 @@ function Manage() {
                     가산점 {c.extras[w.id] || 0}
                   </button>
                 )}
-                {n >= 4 && w.approved && (
+                {!noPrize && n >= 4 && w.approved && (
                   <>
                     <b>
                       {ranks.find((v) => v.work === w.id)?.rank}위 · 추천{" "}
@@ -1859,7 +2447,7 @@ function Manage() {
       </div>
       {n >= 2 && (
         <>
-          <h2>심사 관리</h2>
+          <h2 className="missingList">심사 관리</h2>
           <div className="panel">
             {Object.entries(c.tasks).map(([sid, ids]) => {
               const missing = ids.filter(
@@ -1869,7 +2457,7 @@ function Manage() {
                   ),
               );
               return (
-                <details key={sid}>
+                <details key={sid} open={!!missing.length && n === 2}>
                   <summary>
                     {r.roster.find((x) => x.id === sid)?.name}　
                     {ids.length - missing.length} / {ids.length}편
@@ -1891,7 +2479,7 @@ function Manage() {
                           미완료 제외
                         </button>
                       )}
-                      {n < 4 && (
+                      {n === 2 && (
                         <select
                           value=""
                           onChange={(e) =>
@@ -1906,6 +2494,7 @@ function Manage() {
                           {r.roster
                             .filter(
                               (x) =>
+                                !x.absent &&
                                 c.tasks[x.id] &&
                                 !c.tasks[x.id].includes(k) &&
                                 x.id !==
@@ -2010,7 +2599,7 @@ function Board() {
         )}
         <b>✦　{r.name}　✦</b>
         <h1>{c.name}</h1>
-        {c.stage < 5 ? (
+        {c.stage < 5 || c.purpose === "감상 나눔" || c.purpose === "성장" ? (
           <>
             <div className="join">
               <Qr code={r.code} />
@@ -2162,89 +2751,110 @@ function StudentHome() {
         <Feather size={80} />
       </section>
       <h2>참여할 대회</h2>
-      {!r.contests.length && <p>선생님이 대회를 시작하면 여기에 나타나요.</p>}
+      {!r.contests.some((t) => !t.stored) && (
+        <p>선생님이 대회를 시작하면 여기에 나타나요.</p>
+      )}
       <div className="cards">
-        {r.contests.map((t) => {
-          const w = t.works.find((x) => x.author === id);
-          const mine = t.reviews.filter((x) => x.by === id && !x.invalid);
-          return (
-            <div className="panel stack" key={t.id}>
-              <div className="between">
-                <b className="tag">{stages[t.stage]}</b>
-                {t.stage === 1 && <Timer c={t} />}
+        {r.contests
+          .filter((x) => !x.stored)
+          .map((t) => {
+            const w = t.works.find((x) => x.author === id);
+            const mine = t.reviews.filter((x) => x.by === id && !x.invalid);
+            return (
+              <div className="panel stack" key={t.id}>
+                <div className="between">
+                  <b className="tag">{stages[t.stage]}</b>
+                  {t.stage === 1 && <Timer c={t} />}
+                </div>
+                <h3>{t.name}</h3>
+                <small>{t.rule}</small>
+                {!!t.goal && (
+                  <b>
+                    공동 목표 · {t.classTotal || 0}/{t.goal}건{" "}
+                    {(t.classTotal || 0) >= t.goal && "달성!"}
+                  </b>
+                )}
+                {!t.stage && (
+                  <p>{new Date(t.start).toLocaleString("ko")} 시작 예정</p>
+                )}
+                {(t.stage === 1 || t.late?.includes(id)) &&
+                  !t.suspended &&
+                  (w?.submitted ? (
+                    <p>✓ 제출 완료 · {numberOf(w)}</p>
+                  ) : (
+                    <button
+                      className="primary"
+                      onClick={() => pick(t.id, "write")}
+                    >
+                      {w ? "이어서 쓰기" : "작품 쓰기"}
+                    </button>
+                  ))}
+                {t.suspended && <p>선생님이 수업을 잠시 멈췄어요.</p>}
+                {t.featured && (
+                  <details>
+                    <summary>함께 읽고 고치기</summary>
+                    <p>{t.lesson}</p>
+                    {t.selectedEdit && (
+                      <p className="hint">함께 고친 문장 · {t.selectedEdit}</p>
+                    )}
+                    <button
+                      onClick={() => {
+                        const text = prompt(
+                          "함께 고쳐 쓸 문장을 제안하세요.",
+                          t.sharedEdits?.[id] || "",
+                        );
+                        if (text) send("propose", { cid: t.id, text });
+                      }}
+                    >
+                      고친 문장 제안하기
+                    </button>
+                    <article>
+                      {t.works.find((w) => w.id === t.featured)?.body}
+                    </article>
+                  </details>
+                )}
+                {t.stage === 3 && <p>선생님이 채점하고 있어요.</p>}
+                {t.stage === 2 && !!t.tasks[id]?.length && (
+                  <Practice contest={t} />
+                )}
+                {t.stage === 2 &&
+                  !t.suspended &&
+                  (t.tasks[id]?.length ? (
+                    <button
+                      className="primary"
+                      onClick={() => pick(t.id, "review")}
+                    >
+                      심사위원 활동 {mine.length}/{t.tasks[id].length} · 약{" "}
+                      {Math.max(0, t.tasks[id].length - mine.length) * 2}분 남음
+                    </button>
+                  ) : (
+                    <p>심사를 기다리고 있어요.</p>
+                  ))}
+                {t.stage === 4 && <p>시상식 준비 중입니다.</p>}
+                {t.stage >= 5 && w?.approved && (
+                  <button
+                    className="gold"
+                    onClick={() => pick(t.id, "reflect")}
+                  >
+                    내 결과 · {t.stage === 6 ? "되돌아보기" : "심사평"}
+                  </button>
+                )}
               </div>
-              <h3>{t.name}</h3>
-              <small>{t.rule}</small>
-              {!!t.goal && (
-                <b>
-                  공동 목표 · {t.classTotal || 0}/{t.goal}건{" "}
-                  {(t.classTotal || 0) >= t.goal && "달성!"}
-                </b>
-              )}
-              {!t.stage && (
-                <p>{new Date(t.start).toLocaleString("ko")} 시작 예정</p>
-              )}
-              {(t.stage === 1 || t.late?.includes(id)) &&
-                !t.suspended &&
-                (w?.submitted ? (
-                  <p>✓ 제출 완료 · {numberOf(w)}</p>
-                ) : (
-                  <button
-                    className="primary"
-                    onClick={() => pick(t.id, "write")}
-                  >
-                    {w ? "이어서 쓰기" : "작품 쓰기"}
-                  </button>
-                ))}
-              {t.suspended && <p>선생님이 수업을 잠시 멈췄어요.</p>}
-              {t.featured && (
-                <details>
-                  <summary>함께 읽고 고치기</summary>
-                  <p>{t.lesson}</p>
-                  {t.selectedEdit && (
-                    <p className="hint">함께 고친 문장 · {t.selectedEdit}</p>
-                  )}
-                  <button
-                    onClick={() => {
-                      const text = prompt(
-                        "함께 고쳐 쓸 문장을 제안하세요.",
-                        t.sharedEdits?.[id] || "",
-                      );
-                      if (text) send("propose", { cid: t.id, text });
-                    }}
-                  >
-                    고친 문장 제안하기
-                  </button>
-                  <article>
-                    {t.works.find((w) => w.id === t.featured)?.body}
-                  </article>
-                </details>
-              )}
-              {t.stage === 3 && <p>선생님이 채점하고 있어요.</p>}
-              {t.stage === 2 &&
-                !t.suspended &&
-                (t.tasks[id]?.length ? (
-                  <button
-                    className="primary"
-                    onClick={() => pick(t.id, "review")}
-                  >
-                    심사위원 활동 {mine.length}/{t.tasks[id].length} · 약{" "}
-                    {Math.max(0, t.tasks[id].length - mine.length) * 2}분 남음
-                  </button>
-                ) : (
-                  <p>심사를 기다리고 있어요.</p>
-                ))}
-              {t.stage === 4 && <p>시상식 준비 중입니다.</p>}
-              {t.stage >= 5 && w?.approved && (
-                <button className="gold" onClick={() => pick(t.id, "reflect")}>
-                  내 결과 · {t.stage === 6 ? "되돌아보기" : "심사평"}
-                </button>
-              )}
-            </div>
-          );
-        })}
+            );
+          })}
       </div>
       <h2>나의 성장 기록</h2>
+      <button
+        onClick={() => {
+          const text = prompt(
+            "다음 글쓰기에서 해내고 싶은 일",
+            r.roster[0].goalText || "",
+          );
+          if (text !== null) send("goalText", { text });
+        }}
+      >
+        다음 목표 작성
+      </button>
       <button
         onClick={() => {
           const text = prompt(
@@ -2274,7 +2884,7 @@ async function jpeg(file: File) {
   return canvas.toDataURL("image/jpeg", 0.8);
 }
 function Writer() {
-  const { r, c, id, go, send, msg } = useApp();
+  const { r, c, id, go, send, msg, guard } = useApp();
   const existing = c.works.find((w) => w.author === id);
   const key = ["writing", r.code, c.id, id].join("-");
   const [v, update] = state<any>(
@@ -2290,6 +2900,8 @@ function Writer() {
   );
   const [expressions, tag] = state<string>("");
   const [stars, star] = state<string[]>([]);
+  const saved = useRef(existing ? JSON.stringify(existing) : JSON.stringify(v));
+  const [conflict, conflicted] = state<any>(null);
   const draftRef = useRef(v);
   draftRef.current = v;
   const [status, info] = state(""),
@@ -2312,27 +2924,39 @@ function Writer() {
           (obj.version === version.current || !existing)
         )
           update(obj);
+        else if (obj && !existing?.submitted && obj.body !== existing?.body)
+          conflicted(obj);
       })
       .finally(() => start(true));
   }, []);
   const sync = (a: string, data: any) => {
     save.current = save.current
       .then(async () => {
-        if (submitted.current) return;
+        if (
+          submitted.current ||
+          (a === "draft" && saved.current === JSON.stringify(data))
+        )
+          return true;
         const out = await send(a, { ...data, version: version.current });
         if (out) {
           version.current = out.room.contests
             .find((x) => x.id === c.id)
             .works.find((x) => x.author === id).version;
+          saved.current = JSON.stringify(data);
           if (a !== "submit")
             await set(key, {
               ...draftRef.current,
               version: version.current,
             }).catch(() => {});
-          info("✓ 서버 저장 완료 · " + new Date().toLocaleTimeString("ko"));
+          info(
+            JSON.stringify(draftRef.current) === saved.current || a === "submit"
+              ? "✓ 서버 저장 완료 · " + new Date().toLocaleTimeString("ko")
+              : "저장 중…",
+          );
           if (a === "submit") {
             submitted.current = true;
-            await del(key);
+            await del(key).catch(() => {});
+            guard.current = null;
             go("student");
           }
         } else info("기기에 임시 저장 · 서버 저장 다시 시도");
@@ -2341,8 +2965,41 @@ function Writer() {
       .catch(() => info("저장 실패 · 연결을 확인하세요."));
     return save.current;
   };
+  const uploadBusy = useRef(false);
+  uploadBusy.current = sending;
   effect(() => {
-    if (!ready || existing?.submitted || submitted.current) return;
+    if (
+      !ready ||
+      existing?.submitted ||
+      (c.stage !== 1 && !c.late?.includes(id))
+    )
+      return;
+    const flush = async () => {
+      if (submitted.current) return true;
+      if (uploadBusy.current || conflict) return false;
+      const current = draftRef.current;
+      if (saved.current === JSON.stringify(current)) return true;
+      if (!current.pen?.trim() || !current.prompt) {
+        if (
+          !current.body &&
+          !current.title &&
+          !current.picture &&
+          !current.plan?.some(Boolean)
+        )
+          return true;
+        info("필명과 글감을 먼저 정해 주세요.");
+        return false;
+      }
+      await sync("draft", current);
+      return saved.current === JSON.stringify(draftRef.current);
+    };
+    guard.current = flush;
+    return () => {
+      if (guard.current === flush) guard.current = null;
+    };
+  }, [ready, existing?.submitted, conflict, c.stage, c.late?.includes(id)]);
+  effect(() => {
+    if (!ready || conflict || existing?.submitted || submitted.current) return;
     set(key, { ...v, version: version.current }).catch(() =>
       info("기기 저장 공간을 확인해 주세요."),
     );
@@ -2355,22 +3012,44 @@ function Writer() {
     info("저장 중…");
     const t = setTimeout(() => sync("draft", v), 1300);
     const online = () => sync("draft", v);
+    const retry = setInterval(() => {
+      if (
+        navigator.onLine &&
+        saved.current !== JSON.stringify(v) &&
+        !c.suspended
+      )
+        sync("draft", v);
+    }, 18000);
     window.addEventListener("online", online);
     return () => {
       clearTimeout(t);
+      clearInterval(retry);
       window.removeEventListener("online", online);
     };
-  }, [v, ready]);
+  }, [v, ready, conflict, c.suspended]);
   const metrics = units(v.body);
   if ((c.stage !== 1 && !c.late?.includes(id)) || existing?.submitted)
-    return <p>글쓰기가 끝났어요. 작가실로 돌아가세요.</p>;
+    return (
+      <div className="hint">
+        <p>글쓰기가 끝났어요. 작가실로 돌아가세요.</p>
+        {!existing?.submitted && !!v.body && (
+          <button
+            onClick={() =>
+              download("내 원고.txt", [v.title, v.body].join("\n"))
+            }
+          >
+            남은 원고 내려받기
+          </button>
+        )}
+      </div>
+    );
   return (
     <form
       className={"writer stack " + (focus ? "concentrate" : "")}
       data-saving={
         !submitted.current &&
-        !sending &&
-        (status === "저장 중…" || status.includes("다시 시도"))
+        !existing?.submitted &&
+        (!!conflict || sending || saved.current !== JSON.stringify(v))
       }
       onSubmit={async (e) => {
         e.preventDefault();
@@ -2395,6 +3074,32 @@ function Writer() {
         }
       }}
     >
+      {conflict && (
+        <div className="hint stack" role="alert">
+          <b>이 기기와 서버에 서로 다른 글이 있어요.</b>
+          <article>{conflict.body}</article>
+          <div className="row">
+            <button
+              type="button"
+              onClick={() => {
+                update({ ...v, ...conflict, version: version.current });
+                conflicted(null);
+              }}
+            >
+              기기 글로 이어쓰기
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                conflicted(null);
+                update(existing);
+              }}
+            >
+              서버 글 유지
+            </button>
+          </div>
+        </div>
+      )}
       <div className="between">
         <h2>{c.name}</h2>
         <Timer c={c} />
@@ -2641,53 +3346,14 @@ function Writer() {
                   />
                 </Field>
               )}
-              <Field label="손글씨 또는 그림 첨부 · 이름을 가려 주세요">
-                <input
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  onChange={async (e) => {
-                    const files = Array.from(e.target.files || []);
-                    if (files.length) {
-                      wait(true);
-                      try {
-                        const all = [v.picture, ...(v.photos || [])].filter(
-                          Boolean,
-                        );
-                        if (files.length + all.length > 5) {
-                          msg("사진은 다섯 장까지 넣을 수 있어요.");
-                          return;
-                        }
-                        for (const file of files) {
-                          const result = await request("upload", {
-                            code: r.code,
-                            cid: c.id,
-                            photo: await jpeg(file),
-                          });
-                          all.push(result.picture);
-                          patch({ picture: all[0], photos: all.slice(1) });
-                        }
-                        msg("사진을 첨부했어요.");
-                      } catch {
-                        msg("사진을 확인하세요.");
-                      } finally {
-                        wait(false);
-                      }
-                    }
-                  }}
-                />
-              </Field>
-              {v.picture && (
-                <>
-                  <Gallery w={v} />
-                  <button
-                    type="button"
-                    onClick={() => patch({ picture: "", photos: [] })}
-                  >
-                    사진 빼기
-                  </button>
-                </>
-              )}
+              <Images
+                items={[v.picture, ...(v.photos || [])].filter(Boolean)}
+                change={(a: string[]) =>
+                  patch({ picture: a[0] || "", photos: a.slice(1) })
+                }
+                busy={sending}
+                wait={wait}
+              />
             </>
           )}
           {[modes[2], modes[3]].includes(c.mode) && (
@@ -2700,19 +3366,48 @@ function Writer() {
               종이에 썼어요. 제출 후 작품 번호를 적어 주세요.
             </label>
           )}
+          {(c.support ?? 4) > 0 && (
+            <WritingCoach c={c} v={v} plan={() => planView(true)} />
+          )}
           <details>
-            <summary>글쓰기 도움</summary>
-            <p>{lessons[c.kind].join(" · ")} </p>
+            <summary>글쓰기 목표와 평가 기준</summary>
+            <p>{c.rule}</p>
+            {c.rubric.map((row, i) => (
+              <div key={i}>
+                <b>{row.label}</b> · {descriptor(row.label, 1)}
+              </div>
+            ))}
           </details>
         </div>
       </div>
       <div className="between sticky">
-        <small>{status}</small>
+        <small
+          role="status"
+          className={status.includes("완료") ? "saved" : "saving"}
+        >
+          {status ||
+            (existing ? "서버 원고 불러옴" : "필명과 글감 선택 후 자동 저장")}
+        </small>
+        <button
+          type="button"
+          className="bare"
+          onClick={() =>
+            download(
+              "내 글.txt",
+              [v.title, ...(v.plan || []), v.body].join("\n"),
+            )
+          }
+        >
+          원고 받기
+        </button>
         <div className="row">
           <button type="button" onClick={() => sync("draft", v)}>
             임시 저장
           </button>
-          <button className="primary" disabled={sending || c.suspended}>
+          <button
+            className="primary"
+            disabled={sending || c.suspended || !!conflict}
+          >
             작품 제출
           </button>
         </div>
@@ -2721,17 +3416,33 @@ function Writer() {
   );
 }
 function Judge() {
-  const { c, id } = useApp(),
+  const { c, id, guard, msg } = useApp(),
     teacher = id === "teacher";
   const list = teacher
-    ? c.works.filter((w) => w.approved).map((x) => x.id)
-    : c.tasks[id] || [];
+    ? c.works
+        .filter(
+          (w) => w.approved && (!c.finalists || c.finalists.includes(w.id)),
+        )
+        .map((w) => w.id)
+        .sort(
+          (a, b) =>
+            Number(c.deferred?.includes(a) || false) -
+            Number(c.deferred?.includes(b) || false),
+        )
+    : (c.tasks[id] || []).filter((k) =>
+        c.works.some((w) => w.approved && w.id === k),
+      );
   const seen = c.reviews
-    .filter((v) => v.by === id && !v.invalid)
+    .filter((v) => v.by === id && !v.invalid && list.includes(v.work))
     .map((v) => v.work);
-  const [k, choose] = state(list.find((x) => !seen.includes(x)) || list[0]);
+  const [chosen, choose] = state(""),
+    [switching, switchTo] = state(false);
+  const k = list.includes(chosen)
+    ? chosen
+    : list.find((x) => !seen.includes(x)) || list[0];
   const work = c.works.find((w) => w.id === k);
-  if (!work || ![2, 3].includes(c.stage)) return <p>심사가 종료되었습니다.</p>;
+  if (!work || ![2, 3].includes(c.stage) || (!teacher && c.stage !== 2))
+    return <p>심사가 종료되었습니다. 작가실로 돌아가세요.</p>;
   return (
     <>
       <div className="between">
@@ -2740,11 +3451,23 @@ function Judge() {
         </h2>
         <select
           aria-label="심사 작품"
+          disabled={switching}
           value={k}
-          onChange={(e) => choose(e.target.value)}
+          onChange={async (e) => {
+            const next = e.target.value;
+            switchTo(true);
+            const ok = !guard.current || (await guard.current());
+            switchTo(false);
+            if (!ok) {
+              msg("저장 확인 후 이동해 주세요.");
+              return;
+            }
+            choose(next);
+          }}
         >
           {list.map((x) => (
             <option value={x} key={x}>
+              {c.deferred?.includes(x) ? "보류 · " : ""}
               {seen.includes(x) ? "✓ " : ""}
               {numberOf(c.works.find((w) => w.id === x)!)}
             </option>
@@ -2764,7 +3487,7 @@ function Judge() {
   );
 }
 function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
-  const { c, id, send, msg, go } = useApp(),
+  const { r, c, id, send, msg, go, guard } = useApp(),
     teacher = id === "teacher";
   const old = c.reviews.find((v) => v.by === id && v.work === w.id);
   const rows =
@@ -2784,6 +3507,21 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
     [rating, toggle] = state(false);
   const noScore = !teacher && c.format === "감상 중심";
   const start = useRef(Date.now());
+  const peerScores = c.reviews
+    .filter(
+      (v) =>
+        v.work === w.id &&
+        v.by !== "teacher" &&
+        v.by !== w.author &&
+        !v.invalid &&
+        v.marks.length,
+    )
+    .map((x) => x.points);
+  const phrases = r.phrases || [
+    "상황을 구체적으로 표현한 점이 좋습니다.",
+    "인물의 마음이 어떻게 달라졌는지 덧붙여 보세요.",
+    "마지막 문장을 조금 더 인상적으로 완성해 보세요.",
+  ];
   return (
     <div
       data-saving={book.dirty.current}
@@ -2820,22 +3558,30 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
         >
           선택한 문장에 의견 쓰기
         </button>
-        {!teacher && w.author !== id && (
-          <button
-            type="button"
-            onClick={async () => {
-              if (await send("vote", { work: w.id }))
-                msg("작품을 추천했습니다.");
-            }}
-          >
-            {c.pick === w.id
-              ? "★ 내가 추천한 작품"
-              : "☆ 이 작품 추천하기 (한 편)"}
-          </button>
-        )}
+        {!teacher &&
+          (!c.purpose || c.purpose === "대회") &&
+          w.author !== id && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (await send("vote", { work: w.id }))
+                  msg("작품을 추천했습니다.");
+              }}
+            >
+              {c.pick === w.id
+                ? "★ 내가 추천한 작품"
+                : "☆ 이 작품 추천하기 (한 편)"}
+            </button>
+          )}
       </section>
       <form
         className="panel stack"
+        onKeyDown={(e) => {
+          if (teacher && e.ctrlKey && e.key === "Enter" && !busy) {
+            e.preventDefault();
+            e.currentTarget.requestSubmit();
+          }
+        }}
         onSubmit={async (e) => {
           e.preventDefault();
           if (!noScore && marks.includes(-1))
@@ -2860,6 +3606,43 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
         }}
       >
         <small>{book.status}</small>
+        {old?.request && (
+          <p className="hint">선생님의 수정 요청 · {old.request}</p>
+        )}
+        {teacher && (
+          <>
+            <div className="between">
+              <details>
+                <summary>학생 평가 분포 · {peerScores.length}건</summary>
+                {!!peerScores.length && (
+                  <p>
+                    평균 {round(sum(peerScores) / peerScores.length)}점 /{" "}
+                    {maximum(c)}점 ·{" "}
+                    {peerScores.sort((a, b) => a - b).join(" · ")}
+                  </p>
+                )}
+              </details>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (
+                    (!guard.current || (await guard.current())) &&
+                    (await send("defer", { work: w.id }))
+                  ) {
+                    const deferred = c.deferred?.includes(w.id);
+                    if (!deferred && !next())
+                      msg("남은 작품은 목록에서 다시 선택하세요.");
+                  }
+                }}
+              >
+                {c.deferred?.includes(w.id) ? "보류 해제" : "채점 보류"}
+              </button>
+            </div>
+            <small>
+              숫자로 입력하고 Tab으로 이동하세요. Ctrl + Enter로 제출합니다.
+            </small>
+          </>
+        )}
         {quote && (
           <div className="hint">
             {quote}
@@ -2867,6 +3650,21 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
               인용 취소
             </button>
           </div>
+        )}
+        {!noScore && (
+          <details>
+            <summary>점수별 기준 보기</summary>
+            {rows.map((row, i) => (
+              <div className="item" key={i}>
+                <b>{row.label}</b>
+                {[1, 0.8, 0.6, 0.4, 0.2].map((x) => (
+                  <p key={x}>
+                    {Math.round(x * row.max)}점 · {descriptor(row.label, x)}
+                  </p>
+                ))}
+              </div>
+            ))}
+          </details>
         )}
         {!noScore &&
           rows.map((row, i) => {
@@ -2877,17 +3675,38 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
                 <b>
                   {row.label} · {row.max}점
                 </b>
+                <small className="level">
+                  {marks[i] >= 0
+                    ? descriptor(row.label, marks[i] / row.max)
+                    : "점수를 고르면 기준이 보여요."}
+                </small>
                 {teacher ? (
-                  <input
-                    type="number"
-                    required
-                    min={0}
-                    max={row.max}
-                    value={marks[i] === -1 ? "" : marks[i]}
-                    onChange={(e) =>
-                      select(e.target.value === "" ? -1 : +e.target.value)
-                    }
-                  />
+                  <>
+                    <input
+                      inputMode="numeric"
+                      type="number"
+                      required
+                      min={0}
+                      max={row.max}
+                      value={marks[i] === -1 ? "" : marks[i]}
+                      onChange={(e) =>
+                        select(e.target.value === "" ? -1 : +e.target.value)
+                      }
+                    />
+                    <div className="row compact">
+                      {Array.from(
+                        new Set(
+                          [0.4, 0.6, 0.8, 0.9, 1].map((v) =>
+                            Math.round(row.max * v),
+                          ),
+                        ),
+                      ).map((n) => (
+                        <button type="button" key={n} onClick={() => select(n)}>
+                          {n}
+                        </button>
+                      ))}
+                    </div>
+                  </>
                 ) : (
                   <div className="row marks">
                     {([4, 5].includes(c.kind) && [20, 30, 10].includes(row.max)
@@ -2939,6 +3758,39 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
             </button>
           ))}
         </div>
+        {teacher && (
+          <details>
+            <summary>내 피드백 문구 · {phrases.length}개</summary>
+            {phrases.map((v, i) => (
+              <div className="between item" key={i}>
+                <button
+                  type="button"
+                  className="text grow"
+                  onClick={() => write((note + " " + v).trim().slice(0, 500))}
+                >
+                  {v}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    send("phrases", { list: phrases.filter((_, j) => j !== i) })
+                  }
+                >
+                  삭제
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                const v = prompt("자주 쓰는 한 줄 평을 적어 주세요.");
+                if (v) send("phrases", { list: [...phrases, v] });
+              }}
+            >
+              새 문구 등록
+            </button>
+          </details>
+        )}
         <Field label="더 좋아질 점">
           <textarea
             placeholder="이렇게 다듬어 보면 어떨까요?"
@@ -2979,7 +3831,10 @@ function Reflection() {
           </small>
           <h2>{w.title}</h2>
           <h3>
-            {c.ranks[0]?.percent}점　{c.awards[w.id]} {c.awardsExtra?.[id]}
+            {friendly(c)
+              ? "서로의 글을 읽고 나눈 생각"
+              : (c.ranks[0]?.percent ?? "") + "점"}
+            　{c.awards[w.id]} {c.awardsExtra?.[id]}
           </h3>
         </div>
         <Trophy size={55} />
@@ -3015,7 +3870,7 @@ function Reflection() {
           .filter((v) => ["peer", "teacher"].includes(v.by))
           .map((v, i) => (
             <p className="item" key={i}>
-              {v.by === "teacher" ? "선생님" : "친구"} ·{" "}
+              {v.roundLabel} {v.by === "teacher" ? "선생님" : "친구"} ·{" "}
               {v.quote && "「" + v.quote + "」 "}
               {v.note} {v.improve && " · " + v.improve}
               {c.stage === 6 && (
@@ -3055,6 +3910,16 @@ function Reflection() {
       {c.stage === 6 && (
         <section className="panel stack">
           <h2>되돌아보기</h2>
+          {c.reflectionRequired && (
+            <div className="hint">
+              질문 한 가지 이상에 답하고 원고를 고쳐 주세요.{" "}
+              {w.revision &&
+              w.revision !== w.body &&
+              w.reflection?.some(Boolean)
+                ? "✓ 완료"
+                : "아직 진행 중"}
+            </div>
+          )}
           <small>{book.status}</small>
           {w.versions?.map((v, i) => (
             <details key={i}>
@@ -3174,7 +4039,7 @@ function Results() {
     row[3] + " · " + row[8] + "점",
     String(row[10]),
     "나에게 온 한 줄 평",
-    ...c.reviews
+    ...allNotes(c)
       .filter(
         (v) =>
           v.work === scores[i].work &&
@@ -3184,6 +4049,7 @@ function Results() {
       )
       .map(
         (v) =>
+          (v.roundLabel ? v.roundLabel + " · " : "") +
           (v.by === "teacher" ? "선생님" : "친구") +
           " · " +
           [v.quote, v.note, v.improve].filter(Boolean).join(" · "),
@@ -3270,7 +4136,7 @@ function Results() {
         <div className="row">
           <button
             className="primary"
-            onClick={() => excel(c.name, [columns, ...rows], c.reviews, c)}
+            onClick={() => excel(c.name, [columns, ...rows], allNotes(c), c)}
           >
             <Download size={16} />
             엑셀 성적표
@@ -3323,7 +4189,7 @@ function Book() {
         .map((w) => ({
           ...w,
           contest: c.name,
-          notes: c.reviews
+          notes: allNotes(c)
             .filter(
               (v) =>
                 v.work === w.id && allowedReview(c, v) && v.by !== w.author,
@@ -3703,6 +4569,15 @@ function LivePanel() {
             <b>{mask ? i + 1 + "번" : s.name}</b>
             <span>{tag}</span>
             <small>
+              {w?.activity
+                ? "저장 " +
+                  new Date(w.activity).toLocaleTimeString("ko", {
+                    hour12: false,
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  }) +
+                  " · "
+                : ""}
               {units(w?.body || "").chars}자 ·{" "}
               {tasks.length
                 ? done + "/" + tasks.length + "편"
@@ -3764,7 +4639,7 @@ function LivePanel() {
               onClick={() => {
                 if (
                   confirm(
-                    "출결을 변경할까요? 결석 시 미완료 심사는 재배정하거나 제외합니다.",
+                    "출결을 변경할까요? 상호 심사 중에는 남은 심사를 조정합니다.",
                   )
                 )
                   send("roster", { sid, op: "absent" });
@@ -3775,9 +4650,7 @@ function LivePanel() {
             <button onClick={() => send("disconnect", { sid })}>
               접속 종료
             </button>
-            <button
-              onClick={() => ask("observe", "수업 관찰 기록", focus.s.observed)}
-            >
+            <button onClick={() => ask("observe", "오늘의 수업 관찰 기록")}>
               관찰 기록
             </button>
           </div>
@@ -3787,103 +4660,285 @@ function LivePanel() {
   );
 }
 function ReviewAudit() {
-  const { c, r, send } = useApp();
-  const [inspect, select] = state(""),
-    [only, flag] = state(true);
-  const items = c.reviews.filter(
-    (x) =>
-      x.by !== "teacher" &&
-      (!inspect || inspect === x.by) &&
-      (!only ||
-        x.flag ||
-        x.hidden ||
-        x.report ||
-        x.invalid ||
-        (c.approveNotes && !x.approved)),
+  const { c, r, send, msg } = useApp();
+  const [reader, setReader] = state(""),
+    [work, setWork] = state(""),
+    [group, setGroup] = state("검토 대기"),
+    [page, turn] = state(0),
+    [marked, mark] = state<string[]>([]);
+  const pool = allNotes(c).filter((v) => v.by !== "teacher");
+  const id = (v: any) =>
+    [v.roundLabel, v.by, v.work, v.note, v.improve].join("/");
+  const review = (v: any) => reviewGroup(c, v);
+  const queue = pool.filter(
+    (v) =>
+      (!reader || reader === v.by) &&
+      (!work || work === v.work) &&
+      (group === "전체" ||
+        group === review(v) ||
+        (group === "검토 대기" &&
+          review(v) !== "자기 평가" &&
+          (v.report ||
+            v.request ||
+            (!v.locked &&
+              !v.approved &&
+              (c.approveNotes ||
+                !!v.flag ||
+                v.hidden ||
+                review(v) === "확인 권장"))))),
   );
+  const pages = Math.max(1, Math.ceil(queue.length / 16)),
+    index = Math.min(page, pages - 1);
+  const safe = queue.filter((v) => review(v) === "일반" && !v.approved);
+  const checked = safe.filter((v) => marked.includes(id(v)));
+  const { need, gaps } = checkStage(c);
   return (
-    <details className="panel">
+    <details className="panel audit" open={c.stage === 4 && need.length > 0}>
       <summary>
-        심사 점검 · 검토 대기{" "}
-        {
-          c.reviews.filter(
-            (x) =>
-              x.by !== "teacher" &&
-              (x.report || (c.approveNotes && !x.approved && !x.hidden)),
-          ).length
-        }
-        건
+        심사 점검 · 승인 대기 및 신고 {need.length}건 · 공개 평 부족{" "}
+        {gaps.length}편
       </summary>
-      <select value={inspect} onChange={(e) => select(e.target.value)}>
-        <option value="">전체 심사자</option>
-        {r.roster.map((s) => {
-          const a = c.reviews
-              .filter((v) => v.by === s.id && !v.invalid)
-              .map((v) => v.points),
-            avg = sum(a) / Math.max(1, a.length);
+      <div className="stack">
+        <div className="row">
+          {[
+            "검토 대기",
+            "우선 확인",
+            "확인 권장",
+            "일반",
+            "자기 평가",
+            "전체",
+          ].map((g) => (
+            <button
+              key={g}
+              className={g === group ? "dark" : ""}
+              onClick={() => {
+                setGroup(g);
+                turn(0);
+              }}
+            >
+              {g}
+            </button>
+          ))}
+        </div>
+        <div className="cols">
+          <select
+            aria-label="심사자별"
+            value={reader}
+            onChange={(e) => {
+              setReader(e.target.value);
+              turn(0);
+            }}
+          >
+            <option value="">전체 심사자</option>
+            {r.roster.map((s) => {
+              const a = pool
+                  .filter((v) => v.by === s.id && !v.invalid && v.marks.length)
+                  .map((v) => v.points),
+                avg = sum(a) / Math.max(a.length, 1);
+              return (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                  {!!a.length &&
+                    " · " +
+                      a.length +
+                      "건 · 평균 " +
+                      round(avg) +
+                      "점 · 표준편차 " +
+                      round(
+                        Math.sqrt(sum(a.map((n) => (n - avg) ** 2)) / a.length),
+                      )}
+                </option>
+              );
+            })}
+          </select>
+          <select
+            aria-label="작품별"
+            value={work}
+            onChange={(e) => {
+              setWork(e.target.value);
+              turn(0);
+            }}
+          >
+            <option value="">전체 작품</option>
+            {c.works
+              .filter((w) => w.approved)
+              .map((w) => (
+                <option value={w.id} key={w.id}>
+                  {w.title} · 공개{" "}
+                  {
+                    pool.filter(
+                      (v) =>
+                        v.work === w.id &&
+                        v.by !== w.author &&
+                        allowedReview(c, v),
+                    ).length
+                  }
+                  건
+                </option>
+              ))}
+          </select>
+        </div>
+        {!!gaps.length && (
+          <details>
+            <summary>친구 평이 부족한 작품</summary>
+            <div className="row">
+              {gaps.map((w) => (
+                <button
+                  key={w.id}
+                  onClick={() => {
+                    setWork(w.id);
+                    setGroup("전체");
+                    setReader("");
+                    turn(0);
+                  }}
+                >
+                  {w.title}
+                </button>
+              ))}
+            </div>
+          </details>
+        )}
+        <div className="row">
+          <b>{queue.length}건</b>
+          <button
+            onClick={() =>
+              mark(checked.length === safe.length ? [] : safe.map(id))
+            }
+            disabled={!safe.length}
+          >
+            일반 평 {safe.length}건 선택
+          </button>
+          <button
+            className="primary"
+            disabled={!checked.length}
+            onClick={async () => {
+              if (
+                !confirm(
+                  "선택한 일반 평 " +
+                    checked.length +
+                    "건을 검토했나요? 승인하면 결과 공개 때 학생에게 보입니다.",
+                )
+              )
+                return;
+              if (
+                await send("publishBatch", {
+                  refs: checked.map((v) => [
+                    v.by,
+                    v.work,
+                    v.roundLabel === "예선",
+                    v.note,
+                    v.improve || "",
+                    v.quote || "",
+                  ]),
+                })
+              ) {
+                mark([]);
+                msg("선택한 의견을 승인했습니다.");
+              }
+            }}
+          >
+            선택 승인 · {checked.length}건
+          </button>
+        </div>
+        {queue.slice(index * 16, index * 16 + 16).map((v) => {
+          const qual = v.roundLabel === "예선",
+            ref = { work: v.work, by: v.by, qual },
+            act = (o: any) => send("moderate", { ...ref, ...o });
           return (
-            <option key={s.id} value={s.id}>
-              {s.name} · {a.length}건 · 평균 {round(avg)}점 · 표준편차{" "}
-              {round(
-                Math.sqrt(
-                  sum(a.map((n) => (n - avg) ** 2)) / Math.max(1, a.length),
-                ),
+            <div key={id(v)} className="item stack">
+              <b>
+                {safe.includes(v) && (
+                  <input
+                    type="checkbox"
+                    aria-label="일반 평 선택"
+                    checked={marked.includes(id(v))}
+                    onChange={(e) =>
+                      mark(
+                        e.target.checked
+                          ? [...marked, id(v)]
+                          : marked.filter((k) => k !== id(v)),
+                      )
+                    }
+                  />
+                )}
+                {v.roundLabel} {r.roster.find((s) => s.id === v.by)?.name} →{" "}
+                {c.works.find((w) => w.id === v.work)?.title} · {review(v)}{" "}
+                {v.marks.length ? v.points + "점" : ""}{" "}
+                {v.approved && !v.hidden ? " · 승인" : ""}{" "}
+                {v.locked && "· 잠금"} {v.hidden && "· 숨김"}
+              </b>
+              <small>
+                {v.flag} {v.report && "신고 · " + v.report}{" "}
+                {v.request && "수정 요청 · " + v.request}
+              </small>
+              <p>
+                {v.quote} {v.note} {v.improve}
+              </p>
+              {!!v.history?.length && (
+                <details>
+                  <summary>수정 이력</summary>
+                  {v.history.map((x, i) => (
+                    <p key={i}>{x}</p>
+                  ))}
+                </details>
               )}
-            </option>
+              <div className="row">
+                <button
+                  onClick={() => act({ publish: true })}
+                  disabled={v.invalid}
+                >
+                  승인 · 공개
+                </button>
+                <button onClick={() => act({ hide: true })}>
+                  {v.hidden ? "숨김 해제" : "숨김"}
+                </button>
+                {v.report && (
+                  <button onClick={() => act({ resolve: true })}>
+                    신고 처리 · 계속 숨김
+                  </button>
+                )}
+                {!qual && c.stage < 4 && (
+                  <button onClick={() => act({})}>
+                    {v.invalid ? "점수 복원" : "점수 제외"}
+                  </button>
+                )}
+                {!qual && c.stage === 2 && (
+                  <>
+                    <button onClick={() => act({ unlock: true })}>
+                      수정 허용
+                    </button>
+                    <button
+                      onClick={() => {
+                        const text = prompt("학생에게 전달할 수정 사유");
+                        if (text) act({ rewrite: text });
+                      }}
+                    >
+                      수정 요청
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
           );
         })}
-      </select>
-      <label>
-        <input
-          type="checkbox"
-          checked={only}
-          onChange={(e) => flag(e.target.checked)}
-        />
-        확인할 평만
-      </label>
-      {items.map((v) => (
-        <div className="item" key={v.by + v.work}>
-          <b>
-            {r.roster.find((s) => s.id === v.by)?.name} → {v.work.slice(-5)} ·{" "}
-            {v.points}점 {v.flag} {v.locked && "· 잠금"}{" "}
-            {v.report && "· 신고 " + v.report}
-          </b>
-          <p>
-            {v.quote} {v.note} {v.improve}
-          </p>
-          {v.history?.length ? (
-            <details>
-              <summary>수정 이력</summary>
-              {v.history.map((x, i) => (
-                <p key={i}>{x}</p>
-              ))}
-            </details>
-          ) : null}
+        {pages > 1 && (
           <div className="row">
-            {[
-              ["승인 · 공개", { publish: true }],
-              [v.hidden ? "숨김 해제" : "숨김", { hide: true }],
-              ...(c.stage < 4
-                ? [[v.invalid ? "점수 복원" : "점수 제외", {}]]
-                : []),
-              ...(c.stage === 2 ? [["수정 허용", { unlock: true }]] : []),
-            ].map(([l, o]: any) => (
-              <button
-                key={l}
-                onClick={() =>
-                  send("moderate", { work: v.work, by: v.by, ...o })
-                }
-              >
-                {l}
-              </button>
-            ))}
+            <button disabled={!index} onClick={() => turn(index - 1)}>
+              이전
+            </button>
+            {index + 1} / {pages}
+            <button
+              disabled={index === pages - 1}
+              onClick={() => turn(index + 1)}
+            >
+              다음
+            </button>
           </div>
-        </div>
-      ))}
+        )}
+      </div>
     </details>
   );
 }
-
 function Estimate({ o, r }: { o: Options; r: Room }) {
   const n = r.roster.filter((x) => !x.absent).length;
   const count =
@@ -4012,7 +5067,7 @@ function Gallery({ w }: { w: Work }) {
   );
 }
 function useNotebook(work: string, initial: any) {
-  const { r, c, id, send } = useApp();
+  const { r, c, id, send, guard } = useApp();
   const key = [
     "wf",
     r.code,
@@ -4023,7 +5078,7 @@ function useNotebook(work: string, initial: any) {
   ].join("-");
   const remote = c.scratch?.[id + "/" + work];
   const [data, put] = state<any>({ ...initial, ...remote?.value }),
-    [status, info] = state(remote ? "임시 저장본 복원" : "");
+    [status, info] = state(remote ? "자동 저장본 복원" : "");
   const dirty = useRef(false),
     latest = useRef<any>(null),
     ongoing = useRef(Promise.resolve<any>(null)),
@@ -4067,12 +5122,26 @@ function useNotebook(work: string, initial: any) {
   }
   effect(() => {
     const t = setTimeout(sync, 1400);
+    const retry = setInterval(sync, 18000);
     window.addEventListener("online", sync);
     return () => {
       clearTimeout(t);
+      clearInterval(retry);
       window.removeEventListener("online", sync);
     };
   }, [data]);
+  effect(() => {
+    const flush = async () => {
+      if (!dirty.current || finished.current) return true;
+      sync();
+      await ongoing.current;
+      return !dirty.current;
+    };
+    guard.current = flush;
+    return () => {
+      if (guard.current === flush) guard.current = null;
+    };
+  }, [key, c.stage]);
   async function commit(action: string, payload: any) {
     finished.current = true;
     await ongoing.current;
@@ -4088,7 +5157,17 @@ function useNotebook(work: string, initial: any) {
   return { data, patch, status, commit, dirty };
 }
 
-function Portfolio({ rows, student: s }) {
+function Portfolio({ rows, student: s, period }: any) {
+  const notes = (s.observations || [])
+    .filter((x) => period === "전체" || (x.term || "미지정") === period)
+    .map(
+      (x) =>
+        (x.at ? new Date(x.at).toLocaleDateString("ko") : "") +
+        " " +
+        x.term +
+        " · " +
+        x.text,
+    );
   const { r, id, send } = useApp();
   const months: Record<string, number> = {},
     skills: Record<string, number[]> = {},
@@ -4099,9 +5178,10 @@ function Portfolio({ rows, student: s }) {
     const m = new Date(
       t.created || w.activity || Date.now(),
     ).toLocaleDateString("ko", { year: "numeric", month: "long" });
-    months[m] = (months[m] || 0) + units(w.revision || w.body).chars;
-    (genres[titles[t.kind]] ??= []).push(a.percent);
-    const reviews = t.reviews.filter((v) =>
+    months[m] =
+      (months[m] || 0) + (w.totals?.chars ?? units(w.revision || w.body).chars);
+    if (!friendly(t)) (genres[titles[t.kind]] ??= []).push(a.percent);
+    const reviews = allNotes(t).filter((v) =>
       id === "teacher"
         ? v.work === w.id && v.by !== s.id && !v.invalid
         : ["peer", "teacher"].includes(v.by),
@@ -4122,7 +5202,7 @@ function Portfolio({ rows, student: s }) {
   const avg = (v: number[]) => round(sum(v) / v.length);
   const timeline: Record<string, number[]> = {};
   for (const { t, w } of rows) {
-    const entries = t.reviews.filter((v) =>
+    const entries = allNotes(t).filter((v) =>
       id === "teacher"
         ? v.work === w.id && v.by !== s.id && !v.invalid
         : ["teacher", "peer"].includes(v.by),
@@ -4151,10 +5231,14 @@ function Portfolio({ rows, student: s }) {
     ...plus.slice(-5),
     "다음 글에서 바꿀 점",
     ...opinions.slice(-5),
-    s.observed || "",
+    "다음 목표 · " + (s.goalText || "미정"),
+    ...(s.observations ? notes : [s.observed || ""]),
   ];
   const reviews = rows.reduce(
-    (a, x) => a + x.t.reviews.filter((v) => v.by === s.id && !v.invalid).length,
+    (a, x) =>
+      a +
+      (x.w.totals?.reviews ??
+        allNotes(x.t).filter((v) => v.by === s.id && !v.invalid).length),
     0,
   );
   return (
@@ -4169,6 +5253,34 @@ function Portfolio({ rows, student: s }) {
         {rows.some((x) => x.w.revision && x.w.revision !== x.w.body) &&
           "· 퇴고 달인"}
       </b>
+      {s.goalText && <p className="hint">다음 목표 · {s.goalText}</p>}
+      {!!notes.length && (
+        <details>
+          <summary>교사 관찰 기록 {notes.length}건</summary>
+          {notes.map((v, i) => (
+            <p className="item" key={i}>
+              {v}
+            </p>
+          ))}
+        </details>
+      )}
+      {rows.some((x) => x.t.summaryOnly) && (
+        <small>
+          보관함의 분량과 점수도 포함합니다. 원고와 전체 평은 보관 해제 후 볼 수
+          있어요.
+        </small>
+      )}
+      {rows
+        .filter((x) => x.w.revision && x.w.body !== x.w.revision)
+        .map(({ t, w }) => (
+          <details key={w.id}>
+            <summary>{w.title} · 초고와 최종 원고 비교</summary>
+            <div className="compare">
+              <article>{w.body}</article>
+              <article>{w.revision}</article>
+            </div>
+          </details>
+        ))}
       {Object.entries(months).map(([m, n]) => (
         <span key={m}>
           {m} · {n}자 /{" "}
@@ -4181,7 +5293,10 @@ function Portfolio({ rows, student: s }) {
                     month: "long",
                   }) === m,
               )
-              .map((x) => units(x.w.revision || x.w.body).lines),
+              .map(
+                (x) =>
+                  x.w.totals?.lines ?? units(x.w.revision || x.w.body).lines,
+              ),
           )}
           문장{" "}
           <progress value={n} max={Math.max(1, ...Object.values(months))} />
@@ -4219,10 +5334,7 @@ function Portfolio({ rows, student: s }) {
         {id === "teacher" && (
           <button
             onClick={() => {
-              const text = prompt(
-                "관찰 기록 · 상담 보고서에 포함됩니다.",
-                s.observed || "",
-              );
+              const text = prompt("관찰 기록 · 상담 보고서에 포함됩니다.", "");
               if (text !== null) requestObservation(text);
             }}
           >
@@ -4241,7 +5353,9 @@ function Portfolio({ rows, student: s }) {
                       [s.name + " 작가의 이야기", s.bio || ""],
                     ],
                     images = [""];
-                  for (const { w } of rows) {
+                  if (rows.every((x) => x.t.summaryOnly))
+                    return alert("원고를 포함하려면 보관을 먼저 해제하세요.");
+                  for (const { w } of rows.filter((x) => !x.t.summaryOnly)) {
                     const photos = [w.picture, ...(w.photos || [])].filter(
                       Boolean,
                     );
@@ -4282,6 +5396,471 @@ function Portfolio({ rows, student: s }) {
     </div>
   );
   function requestObservation(text) {
-    send("observe", { sid: s.id, text });
+    send("observe", {
+      sid: s.id,
+      text,
+      term: period === "전체" ? rows.at(-1)?.t.term : period,
+    });
   }
+}
+
+function WritingCoach({ c, v, plan }: any) {
+  const [idx, choose] = state(0),
+    [done, finish] = state<string[]>([]);
+  const count = units(v.body).chars;
+  const q = lessons[c.kind];
+  const starters = [
+    ["그날 아침에는 평소와 달리…", "나는 아직도 그날을 기억한다."],
+    ["둘을 나란히 놓고 보면…", "자세히 살펴보면…"],
+    ["교실 문이 벌컥 열렸다.", "(조용히 다가서며) 혹시…"],
+    ["그 뒤로 며칠이 지났다.", "하지만 이야기는 여기서 끝나지 않았다."],
+    ["내 마음을 꼭 닮은 말이 있다."],
+    ["영화가 끝나고도 떠오른 건…"],
+    ["우리 반에서 자주 들리는 말은…"],
+    ["나는 이렇게 바뀌어야 한다고 생각한다.", "이 문제를 해결하려면…"],
+    ["내가 이 영화를 추천하는 이유는…"],
+    ["처음 만난 순간…"],
+    ["미래의 나에게,"],
+    ["오늘은 어떤 색일까?"],
+  ];
+  const items = [
+    q.slice(1, 5),
+    starters[c.kind],
+    [
+      q[3] + " 부분에 구체적인 예를 덧붙이면 어떨까요?",
+      c.kind === 7
+        ? "근거의 출처와 실제 사례를 덧붙여 보세요."
+        : "그때의 소리나 친구가 한 말을 옮겨 보세요.",
+      count < c.words
+        ? "목표까지 " +
+          (c.words - count) +
+          "자예요. 가장 중요한 순간을 자세히 적어 보세요."
+        : "분량을 채웠어요. 겹치는 설명을 줄여 보세요.",
+    ],
+    [
+      "제목과 내용이 어울리나요?",
+      q.at(-1)!,
+      "반복한 표현이 없나요?",
+      "소리 내어 읽을 때 자연스러운가요?",
+    ],
+  ];
+  const n = Math.min(idx, (c.support ?? 4) - 1);
+  return (
+    <details className="coach">
+      <summary>글쓰기 도움 · 막힌 부분 골라 보기</summary>
+      <div className="row">
+        {["글감 찾기", "첫 문장", "내용 늘리기", "스스로 점검"]
+          .slice(0, c.support ?? 4)
+          .map((s, i) => (
+            <button
+              key={i}
+              type="button"
+              className={n === i ? "dark" : ""}
+              onClick={() => choose(i)}
+            >
+              {s}
+            </button>
+          ))}
+      </div>
+      <b>{v.prompt || q[0]}</b>
+      {items[n].map((x) => (
+        <label key={x} className="item">
+          {n === 3 && (
+            <input
+              type="checkbox"
+              checked={done.includes(x)}
+              onChange={(e) =>
+                finish(
+                  e.target.checked ? [...done, x] : done.filter((t) => t !== x),
+                )
+              }
+            />
+          )}
+          {x}
+        </label>
+      ))}
+      {n === 0 && (
+        <button type="button" onClick={plan}>
+          생각 정리에 메모하기
+        </button>
+      )}
+    </details>
+  );
+}
+function Practice({ contest: c }: any) {
+  const [point, rate] = state(0),
+    [line, select] = state(0);
+  return (
+    <details className="coach">
+      <summary>심사 연습 · 점수에 반영되지 않아요</summary>
+      <article>
+        비가 내리자 운동장이 조용해졌다. 우산 없이 서 있던 내 어깨 위로 노란
+        지붕이 생겼다. 민지가 자기 우산을 내 쪽으로 기울였다.
+      </article>
+      {c.format !== "감상 중심" && (
+        <>
+          <b>표현력은 몇 점을 주고 싶나요?</b>
+          <div className="row">
+            {[2, 4, 6, 8, 10].map((n) => (
+              <button
+                key={n}
+                className={n === point ? "dark" : ""}
+                onClick={() => rate(n)}
+              >
+                {n}점
+              </button>
+            ))}
+          </div>
+          {!!point && (
+            <p>
+              내 기준 · {descriptor("표현", point / 10)}
+              <br />
+              예시 10점 · 우산을 노란 지붕으로 표현해 장면을 그려 볼 수 있어요.
+            </p>
+          )}
+        </>
+      )}
+      <b>친구에게 도움이 되는 의견을 골라 보세요.</b>
+      <div className="row">
+        <button onClick={() => select(1)}>잘 썼다.</button>
+        <button onClick={() => select(2)}>
+          노란 지붕이라는 말에서 친구의 따뜻함이 느껴져.
+        </button>
+      </div>
+      {!!line && (
+        <p role="status">
+          {line === 2
+            ? "맞아요. 어떤 표현이 왜 좋은지 알려 줬어요."
+            : "기억에 남은 표현과 그 이유를 하나 더 알려 주세요."}
+        </p>
+      )}
+    </details>
+  );
+}
+
+function Images({ items, change, busy, wait, sid }: any) {
+  const { c, r, msg } = useApp(),
+    [editing, edit] = state(-1);
+  const upload = async (photo: string) =>
+    (await request("upload", { photo, cid: c.id, code: r.code, sid })).picture;
+  async function add(e: any, i?: number) {
+    const files = Array.from(e.target.files || []) as File[];
+    e.target.value = "";
+    if (!files.length) return;
+    if (i === undefined && items.length + files.length > 5)
+      return msg("사진은 다섯 장까지 넣을 수 있어요.");
+    wait(true);
+    try {
+      const batch = [...items];
+      for (const f of files) {
+        const key = await upload(await jpeg(f));
+        if (i === undefined) batch.push(key);
+        else batch[i] = key;
+      }
+      change(batch);
+      edit(-1);
+      msg("사진을 첨부했어요.");
+    } catch (e: any) {
+      msg(e.message || "사진을 확인하세요.");
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <div className="stack">
+      <Field label="손글씨 또는 그림 첨부 · 이름을 가려 주세요">
+        <input
+          type="file"
+          disabled={busy}
+          accept="image/*"
+          multiple
+          onChange={(e) => add(e)}
+        />
+      </Field>
+      {items.map((k, i) => (
+        <div key={k} className="item stack">
+          <b>
+            사진 {i + 1} / {items.length}
+          </b>
+          <Photo picture={k} />
+          <div className="row">
+            {[-1, 1].map((d) => (
+              <button
+                type="button"
+                key={d}
+                disabled={busy || !items[i + d]}
+                onClick={() => {
+                  const a = items.slice();
+                  [a[i], a[i + d]] = [a[i + d], a[i]];
+                  edit(-1);
+                  change(a);
+                }}
+              >
+                {d < 0 ? "앞으로" : "뒤로"}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => edit(i === editing ? -1 : i)}
+            >
+              자르기 · 밝기 · 이름 가리기
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                edit(-1);
+                change(items.filter((_, j) => i !== j));
+              }}
+            >
+              이 사진 삭제
+            </button>
+          </div>
+          <details>
+            <summary>한 장 교체</summary>
+            <input
+              type="file"
+              accept="image/*"
+              disabled={busy}
+              onChange={(e) => add(e, i)}
+            />
+          </details>
+          {editing === i && (
+            <Crop
+              picture={k}
+              busy={busy}
+              save={async (data) => {
+                wait(true);
+                try {
+                  const a = items.slice();
+                  a[i] = await upload(data);
+                  change(a);
+                  edit(-1);
+                } catch (e: any) {
+                  msg(
+                    /[가-힣]/.test(e.message)
+                      ? e.message
+                      : "연결을 확인한 뒤 다시 시도해 주세요.",
+                  );
+                } finally {
+                  wait(false);
+                }
+              }}
+            />
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+function Crop({ picture, busy, save }: any) {
+  const { r, msg } = useApp();
+  const [img, load] = state<HTMLImageElement>(),
+    [settings, change] = state([0, 0, 0, 0, 100]),
+    [masks, mark] = state<number[][]>([]);
+  const ref = useRef<HTMLCanvasElement>(null),
+    start = useRef<number[]>([]);
+  effect(() => {
+    let live = true;
+    request("photo", { picture, code: r.code })
+      .then((d) => {
+        const image = new Image();
+        image.onload = () => {
+          if (live) load(image);
+        };
+        image.src = d.photo;
+      })
+      .catch(() => msg("사진을 다시 열어 주세요."));
+    return () => {
+      live = false;
+    };
+  }, [picture]);
+  effect(() => {
+    if (!img || !ref.current) return;
+    const cv = ref.current,
+      ctx = cv.getContext("2d")!,
+      [l, r, t, b, light] = settings;
+    cv.width = Math.max(1, Math.round((img.width * (100 - l - r)) / 100));
+    cv.height = Math.max(1, Math.round((img.height * (100 - t - b)) / 100));
+    ctx.drawImage(
+      img,
+      (img.width * l) / 100,
+      (img.height * t) / 100,
+      cv.width,
+      cv.height,
+      0,
+      0,
+      cv.width,
+      cv.height,
+    );
+    if (light !== 100) {
+      ctx.fillStyle = light > 100 ? "white" : "black";
+      ctx.globalAlpha = Math.abs(light - 100) / 100;
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = "#182239";
+    for (const [x, y, w, h] of masks) ctx.fillRect(x, y, w, h);
+  }, [img, settings, masks]);
+  function point(e) {
+    const c = ref.current!,
+      b = c.getBoundingClientRect();
+    return [
+      ((e.clientX - b.left) * c.width) / b.width,
+      ((e.clientY - b.top) * c.height) / b.height,
+    ];
+  }
+  return (
+    <div className="hint stack">
+      <p>
+        가릴 이름 위를 손가락이나 마우스로 드래그하세요. 가린 뒤에는 자르기를
+        잠급니다.
+      </p>
+      <canvas
+        ref={ref}
+        style={{ width: "100%", touchAction: "none" }}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          start.current = point(e);
+        }}
+        onPointerUp={(e) => {
+          if (!start.current.length) return;
+          const [x, y] = start.current,
+            [a, b] = point(e);
+          mark([...masks, [x, y, a - x, b - y]]);
+          start.current = [];
+        }}
+      />
+      {["왼쪽", "오른쪽", "위", "아래", "밝기"].map((l, i) => (
+        <label key={l}>
+          {l} {settings[i]}%
+          <input
+            type="range"
+            min={i === 4 ? 65 : 0}
+            max={i === 4 ? 135 : 45}
+            disabled={i < 4 && !!masks.length}
+            value={settings[i]}
+            onChange={(e) =>
+              change(settings.map((v, j) => (j === i ? +e.target.value : v)))
+            }
+          />
+        </label>
+      ))}
+      <div className="row">
+        <button type="button" onClick={() => mark(masks.slice(0, -1))}>
+          가리기 취소
+        </button>
+        <button
+          type="button"
+          disabled={!img || busy}
+          onClick={() => save(ref.current!.toDataURL("image/jpeg", 0.79))}
+        >
+          편집 적용
+        </button>
+      </div>
+    </div>
+  );
+}
+function PaperDesk() {
+  const { c, r, send, msg } = useApp();
+  const [sid, choose] = state(""),
+    [items, change] = state<string[]>([]),
+    [busy, wait] = state(false),
+    [title, name] = state("");
+  async function sheets(grid: boolean) {
+    const papers = c.works.filter(
+      (w) => w.submitted && (w.paper || !w.body || !!w.picture),
+    );
+    const labels = papers.length
+      ? papers.map(numberOf)
+      : ["작품 번호 __________________"];
+    const qr = await QRCode.toDataURL(location.origin + "/?join=" + r.code, {
+      width: 240,
+      margin: 2,
+    });
+    printPages(
+      c.name,
+      labels.map((l) => [
+        c.name + " · " + l,
+        "제목 ________________________________",
+        "이름을 쓰지 마세요. QR로 학급에 입장해요.",
+        ...Array(20).fill(""),
+      ]),
+      grid ? "manuscriptSheet" : "ruledSheet",
+      "A4",
+      "밤하늘",
+      labels.map(() => qr),
+    );
+  }
+  return (
+    <details className="panel">
+      <summary>
+        종이 수업 · 배부 {c.works.filter((w) => w.handoff === "배부").length}편
+        · 회수 {c.works.filter((w) => w.handoff === "회수").length}편
+      </summary>
+      <div className="stack">
+        <small>
+          종이 작품 일괄 등록 후 해당 작품 번호와 학급 입장 QR이 인쇄됩니다.
+          등록 전에는 빈 양식 1장이 나옵니다.
+        </small>
+        <div className="row">
+          <button onClick={() => sheets(true)}>400자 원고지</button>
+          <button onClick={() => sheets(false)}>줄글 활동지</button>
+        </div>
+        <b>학생 대신 촬영본 등록</b>
+        <select
+          disabled={busy}
+          aria-label="대신 등록할 학생"
+          value={sid}
+          onChange={(e) => {
+            change([]);
+            choose(e.target.value);
+            name("");
+          }}
+        >
+          <option value="">학생 선택</option>
+          {r.roster
+            .filter(
+              (s) =>
+                !s.absent &&
+                !c.works.find((w) => w.author === s.id && w.submitted),
+            )
+            .map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+        </select>
+        {sid && (
+          <>
+            <input
+              placeholder="종이 작품 제목"
+              value={title}
+              onChange={(e) => name(e.target.value)}
+            />
+            <Images
+              items={items}
+              change={change}
+              wait={wait}
+              busy={busy}
+              sid={sid}
+            />
+            <button
+              disabled={!items.length || busy}
+              onClick={async () => {
+                if (await send("scan", { images: items, sid, title })) {
+                  change([]);
+                  choose("");
+                  msg("교사 검토 대기에 등록했습니다.");
+                }
+              }}
+            >
+              촬영본 등록
+            </button>
+          </>
+        )}
+      </div>
+    </details>
+  );
 }

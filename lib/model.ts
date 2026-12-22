@@ -10,6 +10,8 @@ export type Student = {
   help?: string;
   message?: string;
   observed?: string;
+  observations?: { at: number; text: string; term: string }[];
+  goalText?: string;
   consent?: boolean;
   bio?: string;
 };
@@ -29,6 +31,9 @@ export type Work = {
   avatar?: string;
   extraPrompt?: string;
   paper?: boolean;
+  handoff?: string;
+  totals?: { chars: number; lines: number; reviews: number; revised?: boolean };
+  teacherOnly?: boolean;
   feedback?: string;
   version?: number;
   photos?: string[];
@@ -44,6 +49,8 @@ export type Review = {
   marks: number[];
   note: string;
   flag: string;
+  request?: string;
+  roundLabel?: string;
   hidden: boolean;
   invalid: boolean;
   points: number;
@@ -81,10 +88,23 @@ export type Options = {
   approveNotes?: boolean;
   format?: string;
   goal?: number;
+  purpose?: string;
+  term?: string;
+  support?: number;
+  minNotes?: number;
+  qualWeight?: number;
+  tieRule?: string;
+  planMinutes?: number;
+  reflectionRequired?: boolean;
 };
 export type Contest = Options & {
   id: string;
   checkpoint?: Contest;
+  earlier?: Contest[];
+  points?: number[];
+  deferred?: string[];
+  picks?: string[];
+  summaryOnly?: boolean;
   scratch?: Record<string, { at: number; value: any }>;
   canUndo?: boolean;
   savedAt?: number;
@@ -133,6 +153,9 @@ export type Room = {
   uploads?: string[];
   notice?: string;
   period?: string;
+  phrases?: string[];
+  keep?: number;
+  uploadTimes?: Record<string, number>;
 };
 export type Score = {
   work: string;
@@ -246,8 +269,13 @@ export function allowedReview(c: Contest, v: Review) {
 export function timeLeft(c: Contest, id: string) {
   return Math.max(
     0,
-    (c.end ? Math.ceil((c.end - Date.now()) / 1000) : c.remaining) +
-      (c.extraTime?.[id] || 0),
+    (c.end
+      ? Math.ceil(
+          (c.end -
+            (c.suspendedAt && c.suspended ? c.suspendedAt : Date.now())) /
+            1000,
+        )
+      : c.remaining) + (c.extraTime?.[id] || 0),
   );
 }
 export function limits(c: Contest, w: Partial<Work>, id: string) {
@@ -263,18 +291,24 @@ export function limits(c: Contest, w: Partial<Work>, id: string) {
 }
 export function grade(c: Contest): Score[] {
   const teacherOnly = c.judging === judging[4] || c.format === "감상 중심";
-  const weight = teacherOnly
+  const baseWeight = teacherOnly
     ? 0
     : c.judging === judging[1]
       ? 100
       : c.method === methods[1]
         ? 70
         : c.weight;
+  if (friendly(c)) return [];
   const results = c.works
     .filter((w) => w.approved)
     .map((w) => {
       const prior =
         c.finalists && !c.finalists.includes(w.id) ? c.preliminary : undefined;
+      const weight = w.teacherOnly
+        ? 0
+        : prior
+          ? (c.qualWeight ?? 100)
+          : baseWeight;
       const tasks = prior
         ? Object.fromEntries(
             prior
@@ -287,7 +321,14 @@ export function grade(c: Contest): Score[] {
       );
       const valid = (
         prior
-          ? [...prior, ...c.reviews.filter((x) => x.by === "teacher")]
+          ? [
+              ...prior,
+              ...c.reviews.filter(
+                (x) =>
+                  x.by === "teacher" &&
+                  !prior.some((p) => p.work === x.work && p.by === "teacher"),
+              ),
+            ]
           : c.reviews
       ).filter((r) => r.work === w.id && !r.invalid);
       const peers = valid.filter((r) => expected.includes(r.by));
@@ -296,7 +337,7 @@ export function grade(c: Contest): Score[] {
         peer =
           (pts / Math.max(peers.length, 1) / Math.max(1, maximum(c))) * 100;
       const teacher = ((master?.points || 0) / maximum(c, true)) * 100;
-      const original = c.method === "원본 합산";
+      const original = c.method === "원본 합산" && !w.teacherOnly;
       const possible = original
         ? expected.length * maximum(c) + (weight === 100 ? 0 : 200)
         : 100;
@@ -355,3 +396,145 @@ export function left(c: Contest) {
 }
 export const timeText = (n: number) =>
   [Math.floor(n / 60), n % 60].map((v) => String(v).padStart(2, "0")).join(":");
+
+export const friendly = (c: Options) =>
+  c.purpose === "감상 나눔" ||
+  (c.purpose === "성장" && c.format === "감상 중심");
+export const allNotes = (c: Contest): Review[] => [
+  ...(c.preliminary || []),
+  ...c.reviews,
+];
+export function reviewGroup(c: Contest, v: Review) {
+  if (c.works.find((w) => w.id === v.work)?.author === v.by) return "자기 평가";
+  if (
+    v.report ||
+    v.hidden ||
+    v.invalid ||
+    v.request ||
+    v.flag?.includes("표현 확인")
+  )
+    return "우선 확인";
+  if (v.flag || v.note.trim().length < 5) return "확인 권장";
+  return "일반";
+}
+export function pending(c: Contest) {
+  const notes = allNotes(c).filter(
+    (x) =>
+      x.by !== "teacher" &&
+      c.works.some((w) => w.id === x.work && w.author !== x.by && w.approved),
+  );
+  const need = notes.filter(
+    (x) =>
+      x.report || (!x.invalid && !x.hidden && c.approveNotes && !x.approved),
+  );
+  const gaps = c.works.filter(
+    (w) =>
+      w.approved &&
+      !w.teacherOnly &&
+      c.judging !== judging[4] &&
+      notes.filter((x) => x.work === w.id && allowedReview(c, x)).length <
+        (c.minNotes ?? 1),
+  );
+  const missing = Object.entries(c.tasks).flatMap(([id, keys]) =>
+    keys
+      .filter(
+        (k) =>
+          !c.reviews.some((x) => x.by === id && x.work === k && !x.invalid),
+      )
+      .map((work) => ({ id, work })),
+  );
+  return { need, gaps, missing };
+}
+export function qualify(c: Contest) {
+  const results = grade({
+    ...c,
+    weight: c.qualWeight ?? 100,
+    method: methods[0],
+    judging: judging[2],
+    finalists: undefined,
+    extras: {},
+  });
+  const n = Math.max(2, Math.ceil(results.length / 3));
+  return {
+    results,
+    n,
+    selected: results
+      .filter((x) => x.percent >= results[n - 1]?.percent)
+      .map((x) => x.work),
+  };
+}
+// Keep finished sheets and existing readers. Fill uncovered works before moving open tasks.
+export function balanced(c: Contest, r: Room) {
+  const valid = c.works.filter(
+    (w) =>
+      w.approved &&
+      !w.teacherOnly &&
+      (!c.finalists || c.finalists.includes(w.id)),
+  );
+  const active = r.roster
+    .filter(
+      (s) =>
+        !s.absent &&
+        (c.finalists || valid.some((w) => w.author === s.id)) &&
+        (c.judging !== judging[3] || c.judges.includes(s.id)),
+    )
+    .map((s) => s.id);
+  const result: Record<string, string[]> = {};
+  if (c.judging === judging[4]) return result;
+  const fixed = (id: string, key: string) =>
+    c.reviews.some((v) => v.by === id && v.work === key && !v.invalid);
+  for (const id of new Set([...Object.keys(c.tasks), ...active])) {
+    result[id] = (c.tasks[id] || []).filter(
+      (key) =>
+        valid.some((w) => w.id === key) &&
+        (active.includes(id) || fixed(id, key)),
+    );
+  }
+  const sorted = () =>
+    [...active].sort((a, b) => result[a].length - result[b].length);
+  for (const w of valid) {
+    const already = Object.keys(result).filter(
+      (id) => id !== w.author && result[id].includes(w.id),
+    );
+    const open = sorted().filter(
+      (id) => id !== w.author && !already.includes(id),
+    );
+    const quota =
+      c.judging === judging[2] && !c.finalists
+        ? c.count
+        : already.length + open.length;
+    for (const id of open.slice(0, Math.max(0, quota - already.length)))
+      result[id].push(w.id);
+    if (
+      c.self &&
+      !c.finalists &&
+      active.includes(w.author) &&
+      !result[w.author].includes(w.id)
+    )
+      result[w.author].push(w.id);
+  }
+  for (let i = 0; i < valid.length * active.length; i++) {
+    let moved = false;
+    const order = sorted();
+    for (const lo of order) {
+      for (const hi of [...order].reverse()) {
+        if (result[hi].length - result[lo].length < 2) break;
+        const k = result[hi].find(
+          (k) =>
+            !fixed(hi, k) &&
+            !result[lo].includes(k) &&
+            valid.some((w) => w.id === k && w.author !== lo && w.author !== hi),
+        );
+        if (k) {
+          result[hi] = result[hi].filter((x) => x !== k);
+          result[lo].push(k);
+          moved = true;
+          break;
+        }
+      }
+      if (moved) break;
+    }
+    if (!moved) break;
+  }
+  return result;
+}

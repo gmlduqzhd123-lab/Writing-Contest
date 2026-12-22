@@ -1165,3 +1165,118 @@ article,
   background: #168475;
   width: min(8%, 24px);
 }
+
+.checkpoint,
+.coach {
+  border: 1px solid #d8e4f5;
+  background: #f3f7ff;
+  border-radius: 16px;
+  padding: 16px;
+  display: grid;
+  gap: 10px;
+}
+.coach[open] > *,
+.audit[open] > *,
+.checkpoint .row {
+  margin-top: 8px;
+}
+.checkpoint,
+.audit,
+.worksHeading,
+.missingList {
+  scroll-margin-top: 84px;
+}
+.audit .item {
+  padding: 14px;
+  overflow-wrap: anywhere;
+}
+.audit .row button,
+.compact button,
+.checkpoint .row button {
+  padding: 8px 12px;
+  font-size: 14px;
+}
+.saved {
+  color: #106850;
+  font-weight: 700;
+}
+.saving {
+  color: #835509;
+}
+.level {
+  display: block;
+  margin: 5px 0 9px;
+}
+.coach label {
+  display: block;
+}
+.compact {
+  margin-top: 6px;
+}
+.hint canvas {
+  background: white;
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px var(--line);
+}
+.stack,
+.coach,
+.checkpoint,
+.compact,
+.audit .item {
+  min-width: 0;
+}
+@media (max-width: 540px) {
+  .checkpoint,
+  .coach {
+    padding: 12px;
+  }
+  .checkpoint .row button,
+  .audit .row button {
+    flex-grow: 1;
+  }
+  .writer .sticky {
+    gap: 4px;
+    padding: 6px;
+  }
+  .writer .sticky button {
+    padding: 7px 9px;
+  }
+  .writer .sticky small {
+    font-size: 11px;
+  }
+  .writer .sticky .row {
+    margin-left: auto;
+  }
+}
+
+.toast {
+  pointer-events: none;
+  bottom: 110px;
+}
+.coach,
+.checkpoint {
+  overflow-wrap: anywhere;
+}
+.coach label,
+.coach p {
+  line-height: 1.75;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .coach button,
+  .checkpoint button {
+    transition: none;
+  }
+}
+@media (max-width: 540px) {
+  .writer .sticky {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 2px 5px;
+  }
+  .writer .sticky small {
+    grid-column: 1/-1;
+  }
+  .writer .sticky .row {
+    justify-content: end;
+  }
+}
