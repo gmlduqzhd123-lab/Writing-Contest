@@ -58,10 +58,14 @@ export const spec = z.object({
   method: z.enum(methods),
   weight: num(),
   judges: z.array(str).max(60),
-  start: z.string().max(40),
+  start: z
+    .string()
+    .max(40)
+    .refine((v) => !v || Number.isFinite(Date.parse(v))),
   bonus: num(),
   reward: num(100000),
   anonymous: z.boolean(),
+  blend: z.boolean().optional(),
 });
 export function newContest(data: any) {
   const o = spec.parse(data);
@@ -193,7 +197,10 @@ export function mutate(r: Room, id: string, b: any) {
   const log = (s: string) => c.log.unshift(new Date().toISOString() + " " + s);
   if (t && a === "next") {
     check(b.stage === c.stage && c.stage < 6, "현재 단계를 다시 확인하세요.");
-    if (!c.stage) c.end = Date.now() + c.remaining * 1000;
+    if (!c.stage) {
+      c.end = Date.now() + c.remaining * 1000;
+      c.start = "";
+    }
     if (c.stage === 1) opening(c, r);
     if (c.stage === 3) {
       const ranks = grade(c);
@@ -217,6 +224,7 @@ export function mutate(r: Room, id: string, b: any) {
     if (c.stage === 2) {
       c.tasks = {};
       c.reviews = [];
+      c.votes = {};
       c.end = 0;
       c.remaining = c.minutes * 60;
     }
@@ -231,7 +239,11 @@ export function mutate(r: Room, id: string, b: any) {
     const o = spec.parse(b.options);
     newContest(o);
     check(
-      c.works.every((w) => o.prompts.includes(w.prompt)),
+      c.works.every(
+        (w) =>
+          o.prompts.includes(w.prompt) &&
+          (!w.extraPrompt || (o.blend && o.prompts.includes(w.extraPrompt))),
+      ),
       "학생이 선택한 글감을 삭제할 수 없습니다.",
     );
     Object.assign(c, o);
@@ -285,6 +297,7 @@ export function mutate(r: Room, id: string, b: any) {
       c.stage === 1 && !mine?.submitted,
       "이미 제출했거나 글쓰기 시간이 아닙니다.",
     );
+    const extraPrompt = c.blend ? clean(b.extraPrompt, 180) : "";
     const pen = clean(b.pen, 24),
       prompt = clean(b.prompt, 180);
     check(
@@ -297,11 +310,22 @@ export function mutate(r: Room, id: string, b: any) {
         ),
       "다른 필명을 사용해 주세요.",
     );
-    check(c.prompts.includes(prompt), "글감을 골라 주세요.");
+    check(
+      (!extraPrompt ||
+        (extraPrompt !== prompt && c.prompts.includes(extraPrompt))) &&
+        c.prompts.includes(prompt),
+      "글감을 골라 주세요.",
+    );
     check(
       !c.limit ||
-        c.works.filter((w) => w !== mine && w.prompt === prompt).length <
-          c.limit,
+        [prompt, extraPrompt]
+          .filter(Boolean)
+          .every(
+            (p) =>
+              c.works.filter(
+                (w) => w !== mine && (w.prompt === p || w.extraPrompt === p),
+              ).length < c.limit,
+          ),
       "마감된 글감입니다.",
     );
     check(
@@ -329,6 +353,8 @@ export function mutate(r: Room, id: string, b: any) {
       pen,
       prompt,
       avatar: clean(b.avatar, 8),
+      extraPrompt,
+      paper: !!b.paper,
       title,
       body,
       picture,
@@ -337,6 +363,40 @@ export function mutate(r: Room, id: string, b: any) {
     };
     if (mine) Object.assign(mine, data);
     else c.works.push(data);
+    return;
+  }
+  if (
+    !t &&
+    a === "vote" &&
+    [2, 3].includes(c.stage) &&
+    work?.approved &&
+    work.author !== id &&
+    c.tasks[id]?.includes(work.id)
+  ) {
+    (c.votes ??= {})[id] = work.id;
+    return;
+  }
+  if (t && a === "feedback" && work?.approved && c.stage === 6) {
+    work.feedback = clean(b.text, 900);
+    return;
+  }
+  if (t && a === "excuse" && [2, 3].includes(c.stage) && work?.approved) {
+    const list = c.tasks[b.sid];
+    check(
+      list?.includes(work.id) &&
+        !c.reviews.some(
+          (x) => x.by === b.sid && x.work === work.id && !x.invalid,
+        ),
+    );
+    check(
+      Object.entries(c.tasks).some(
+        ([sid, t]) =>
+          sid !== b.sid && sid !== work.author && t.includes(work.id),
+      ) || c.weight === 0,
+      "다른 심사자가 한 명 이상 필요해요.",
+    );
+    c.tasks[b.sid] = list.filter((k) => k !== work.id);
+    log("미완료 심사 제외 " + work.id);
     return;
   }
   if (a === "review") {
@@ -447,12 +507,15 @@ export function view(r: Room, id: string) {
         return {
           ...options,
           judges: [],
+          pick: c.votes?.[id] || "",
           id: c.id,
           stage: c.stage,
           end: c.end,
           remaining: c.remaining,
           counts: c.prompts.map(
-            (p) => c.works.filter((w) => w.prompt === p).length,
+            (p) =>
+              c.works.filter((w) => w.prompt === p || w.extraPrompt === p)
+                .length,
           ),
           tasks: { [id]: tasks },
           works: c.works.flatMap((w): any[] =>
@@ -468,6 +531,7 @@ export function view(r: Room, id: string) {
                       body: w.body,
                       picture: w.picture,
                       prompt: w.prompt,
+                      extraPrompt: w.extraPrompt,
                       pen:
                         !c.anonymous || (show && c.awards[w.id]) ? w.pen : "",
                       approved: true,

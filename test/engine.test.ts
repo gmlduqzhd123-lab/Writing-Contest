@@ -147,3 +147,55 @@ test("committee and teacher only", () => {
   opening(c, r);
   expect(Object.keys(c.tasks)).toHaveLength(2);
 });
+test("one private recommendation per reader, no self vote", () => {
+  const { r, c, run, open } = make(3);
+  open();
+  const id = r.roster[0].id,
+    vote = (i: number) => run(id, "vote", { work: c.works[i].id });
+  expect(() => vote(0)).toThrow();
+  vote(1);
+  vote(2);
+  expect(Object.values(c.votes!)).toEqual([c.works[2].id]);
+  expect(view(r, id).contests[0].pick).toBe(c.works[2].id);
+  expect(view(r, r.roster[1].id).contests[0].pick).toBe("");
+});
+test("combined prompts honor capacity and remain visible to readers", () => {
+  const { c, r, run, teacher, next } = make(2, {
+    limit: 1,
+    blend: true,
+    prompts: ["시간", "산책", "비밀"],
+  });
+  const work = {
+    pen: "첫째",
+    title: "새벽",
+    body: "글입니다.",
+    prompt: "시간",
+    extraPrompt: "산책",
+  };
+  run(r.roster[0].id, "submit", work);
+  expect(() =>
+    run(r.roster[1].id, "submit", { ...work, pen: "둘째", prompt: "비밀" }),
+  ).toThrow(/마감/);
+  run(r.roster[1].id, "submit", {
+    ...work,
+    pen: "둘째",
+    prompt: "비밀",
+    extraPrompt: "",
+  });
+  teacher("approve", { all: true });
+  next();
+  expect(
+    view(r, r.roster[1].id).contests[0].works.find(
+      (w) => w.id === c.works[0].id,
+    )?.extraPrompt,
+  ).toBe("산책");
+});
+test("excuse outstanding review, preserve at least one peer", () => {
+  const { c, r, teacher, open } = make(3);
+  open();
+  teacher("excuse", { sid: r.roster[1].id, work: c.works[0].id });
+  expect(c.tasks[r.roster[1].id]).not.toContain(c.works[0].id);
+  expect(() =>
+    teacher("excuse", { sid: r.roster[2].id, work: c.works[0].id }),
+  ).toThrow(/한 명/);
+});

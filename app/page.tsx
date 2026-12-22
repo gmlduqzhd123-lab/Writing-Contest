@@ -435,6 +435,7 @@ export default function App() {
         return;
       }
       if (d.student || d.teacher || d.room) {
+        if (a === "join") history.replaceState(null, "", "/");
         setData((old) => (d.student ? d : { ...old, ...d, room: d.room }));
         choose("");
         go(d.student ? "student" : d.room ? "class" : "classes");
@@ -924,6 +925,14 @@ function Editor({ tab }: { tab: string }) {
               onChange={(e) => patch({ name: e.target.value })}
             />
           </Field>
+          <label>
+            <input
+              type="checkbox"
+              checked={!!o.blend}
+              onChange={(e) => patch({ blend: e.target.checked })}
+            />{" "}
+            글감 두 가지 섞어 쓰기 허용
+          </label>
           <Field label="작성 방법">
             <Select
               value={o.mode}
@@ -1366,7 +1375,13 @@ function Manage() {
             {c.prompts.map((p) => (
               <div className="between item" key={p}>
                 {p}
-                <b>{c.works.filter((w) => w.prompt === p).length}명</b>
+                <b>
+                  {
+                    c.works.filter((w) => w.prompt === p || w.extraPrompt === p)
+                      .length
+                  }
+                  명
+                </b>
               </div>
             ))}
           </details>
@@ -1441,7 +1456,14 @@ function Manage() {
                 )}
                 {n >= 4 && w.approved && (
                   <>
-                    <b>{ranks.find((v) => v.work === w.id)?.rank}위</b>
+                    <b>
+                      {ranks.find((v) => v.work === w.id)?.rank}위 · 추천{" "}
+                      {
+                        Object.values(c.votes || {}).filter((k) => k === w.id)
+                          .length
+                      }
+                      표
+                    </b>
                     {n === 4 ? (
                       <Select
                         value={c.awards[w.id] || "선택 안 함"}
@@ -1463,6 +1485,26 @@ function Manage() {
             {w.submitted && (
               <details>
                 <summary>작품 보기</summary>
+                <small>
+                  {[w.prompt, w.extraPrompt].filter(Boolean).join(" + ")}
+                </small>
+                {n === 6 && (
+                  <>
+                    <p>{w.feedback}</p>
+                    <button
+                      onClick={() => {
+                        const text = prompt(
+                          "작가에게 보낼 마지막 피드백",
+                          w.feedback || "",
+                        );
+                        if (text !== null)
+                          send("feedback", { work: w.id, text });
+                      }}
+                    >
+                      최종 피드백 작성
+                    </button>
+                  </>
+                )}
                 <article>{w.body || "종이 또는 사진 작품"}</article>
                 <Photo picture={w.picture} />
                 {w.revision && (
@@ -1501,6 +1543,20 @@ function Manage() {
                   {missing.map((k) => (
                     <p key={k}>
                       미완료 · {numberOf(c.works.find((w) => w.id === k)!)}{" "}
+                      {n < 4 && (
+                        <button
+                          onClick={() => {
+                            if (
+                              confirm(
+                                "결석 등으로 완료하지 못한 심사를 집계에서 제외할까요? 점수는 만점 대비 비율로 비교합니다.",
+                              )
+                            )
+                              send("excuse", { sid, work: k });
+                          }}
+                        >
+                          미완료 제외
+                        </button>
+                      )}
                       {n < 4 && (
                         <select
                           value=""
@@ -1678,7 +1734,14 @@ function Board() {
                     ✧　✦　 {c.awards[w.id]} 　✦　✧
                   </div>
                   <h2>{w.title}</h2>
-                  <p>{w.pen} 작가님</p>
+                  <p>
+                    {w.avatar} {w.pen} 작가님
+                  </p>
+                  <details>
+                    <summary>상장 받기 QR</summary>
+                    <Qr code={r.code} />
+                    <p>개인 번호로 입장한 뒤 내 결과에서 상장을 받으세요.</p>
+                  </details>
                   {open && (
                     <section className="paper">
                       <article>{w.revision || w.body}</article>
@@ -1808,6 +1871,9 @@ function Writer() {
       },
   );
   const [expressions, tag] = state<string>("");
+  const [stars, star] = state<string[]>([]);
+  const draftRef = useRef(v);
+  draftRef.current = v;
   const [status, info] = state(""),
     [ready, start] = state(false),
     [sending, wait] = state(false),
@@ -1838,6 +1904,11 @@ function Writer() {
           version.current = out.room.contests
             .find((x) => x.id === c.id)
             .works.find((x) => x.author === id).version;
+          if (a !== "submit")
+            await set(key, {
+              ...draftRef.current,
+              version: version.current,
+            }).catch(() => {});
           info("✓ 서버 저장 완료");
           if (a === "submit") {
             submitted.current = true;
@@ -1941,7 +2012,9 @@ function Writer() {
             <select
               required
               value={v.prompt}
-              onChange={(e) => patch({ prompt: e.target.value })}
+              onChange={(e) =>
+                patch({ prompt: e.target.value, extraPrompt: "" })
+              }
             >
               <option value="">글감을 골라 주세요</option>
               {c.prompts.map((x, i) => (
@@ -1960,6 +2033,53 @@ function Writer() {
               ))}
             </select>
           </Field>
+          {c.blend && (
+            <Field label="섞어 쓸 글감 (선택)">
+              <select
+                value={v.extraPrompt || ""}
+                onChange={(e) => patch({ extraPrompt: e.target.value })}
+              >
+                <option value="">한 가지로 쓰기</option>
+                {c.prompts
+                  .filter((p) => p !== v.prompt)
+                  .map((p) => (
+                    <option key={p}>{p}</option>
+                  ))}
+              </select>
+            </Field>
+          )}
+          <details>
+            <summary>글감 카드 · 찜 {stars.length}개</summary>
+            {c.prompts.map((p, i) => (
+              <div className="row item" key={p}>
+                <button
+                  type="button"
+                  aria-label={"찜 " + p}
+                  onClick={() =>
+                    star(
+                      stars.includes(p)
+                        ? stars.filter((x) => x !== p)
+                        : [...stars, p],
+                    )
+                  }
+                >
+                  {stars.includes(p) ? "★" : "☆"}
+                </button>
+                <button
+                  className="grow text"
+                  type="button"
+                  disabled={
+                    !!c.limit &&
+                    c.counts![i] >= c.limit &&
+                    existing?.prompt !== p
+                  }
+                  onClick={() => patch({ prompt: p, extraPrompt: "" })}
+                >
+                  {p} · {c.counts![i]}명
+                </button>
+              </div>
+            ))}
+          </details>
           <div className="hint">
             {c.rule} · {c.words}자, {c.sentences}문장 이상 · {c.mode}
           </div>
@@ -1975,7 +2095,10 @@ function Writer() {
       )}
       <div className="paper stack">
         <div className="between">
-          <b>{v.prompt || "나의 첫 문장"}</b>
+          <b>
+            {[v.prompt, v.extraPrompt].filter(Boolean).join(" + ") ||
+              "나의 첫 문장"}
+          </b>
           <div className="row">
             <button type="button" onClick={() => big(!focus)}>
               {focus ? "집중 해제" : "집중 모드"}
@@ -2161,6 +2284,19 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
           {w.body || (!w.picture ? "같은 번호의 종이 작품을 읽어 주세요." : "")}
         </article>
         <Photo picture={w.picture} />
+        {!teacher && w.author !== id && (
+          <button
+            type="button"
+            onClick={async () => {
+              if (await send("vote", { work: w.id }))
+                msg("작품을 추천했습니다.");
+            }}
+          >
+            {c.pick === w.id
+              ? "★ 내가 추천한 작품"
+              : "☆ 이 작품 추천하기 (한 편)"}
+          </button>
+        )}
       </section>
       <form
         className="panel stack"
@@ -2282,6 +2418,29 @@ function Reflection() {
       </div>
       <div className="panel">
         <h3>친구와 선생님의 한 줄 평</h3>
+        {w.feedback && <div className="hint">마지막 피드백 · {w.feedback}</div>}
+        {c.awards[w.id] && (
+          <button
+            onClick={() =>
+              printPages(
+                c.name,
+                [
+                  [
+                    "상 장",
+                    c.awards[w.id],
+                    w.pen + " 작가님",
+                    w.title,
+                    c.name +
+                      "에서 자신만의 이야기를 완성하여 이 상장을 드립니다.",
+                  ],
+                ],
+                "cert",
+              )
+            }
+          >
+            나의 상장 인쇄
+          </button>
+        )}
         {c.reviews
           .filter((v) => ["peer", "teacher"].includes(v.by))
           .map((v, i) => (
@@ -2297,6 +2456,17 @@ function Reflection() {
       {c.stage === 6 && (
         <section className="panel stack">
           <h2>되돌아보기</h2>
+          {c.works
+            .filter((x) => c.awards[x.id])
+            .map((x) => (
+              <details key={x.id}>
+                <summary>
+                  {c.awards[x.id]} · {x.title}
+                </summary>
+                <article>{x.body}</article>
+                <Photo picture={x.picture} />
+              </details>
+            ))}
           {questions.map((q, i) => (
             <Field key={i} label={q}>
               <textarea
@@ -2308,13 +2478,19 @@ function Reflection() {
               />
             </Field>
           ))}
-          <Field label="고쳐 쓴 글">
-            <textarea
-              rows={10}
-              value={text}
-              onChange={(e) => write(e.target.value)}
-            />
-          </Field>
+          <div className="compare">
+            <section>
+              <b>처음 쓴 글</b>
+              <article>{w.body}</article>
+            </section>
+            <Field label="고쳐 쓴 글">
+              <textarea
+                rows={10}
+                value={text}
+                onChange={(e) => write(e.target.value)}
+              />
+            </Field>
+          </div>
           <article>
             {text.split("\n").map((line, i) => (
               <div key={i}>
@@ -2570,8 +2746,7 @@ function Book() {
           한 줄 평 싣기
         </label>
         <p>
-          시상식을 공개한 작품만 선택할 수 있어요. 사진은 PDF에 포함되며 HWPX는
-          편집용 본문입니다.
+          시상식을 공개한 작품만 선택할 수 있어요. 그림과 사진도 함께 실립니다.
         </p>
         <button
           onClick={() =>
@@ -2639,7 +2814,28 @@ function Book() {
         >
           작품집 PDF · 인쇄
         </button>
-        <button disabled={!ids.length} onClick={() => hwpx(title, pages)}>
+        <button
+          disabled={!ids.length}
+          onClick={async () => {
+            try {
+              const images = await Promise.all(
+                chosen.map(async (w) =>
+                  w.picture
+                    ? (
+                        await request("photo", {
+                          picture: w.picture,
+                          code: r.code,
+                        })
+                      ).photo
+                    : "",
+                ),
+              );
+              await hwpx(title, pages, ["", "", "", ...images], size);
+            } catch {
+              msg("작품집을 만들지 못했어요. 사진과 네트워크를 확인하세요.");
+            }
+          }}
+        >
           작품집 HWPX
         </button>
       </section>

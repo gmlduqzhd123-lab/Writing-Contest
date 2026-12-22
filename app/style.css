@@ -881,3 +881,18 @@ article,
     display: none;
   }
 }
+.compare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 16px;
+}
+.stage details {
+  font-size: 16px;
+}
+.stage .qr {
+  display: block;
+  margin: auto;
+}
+.stage summary {
+  color: #ffd369;
+}

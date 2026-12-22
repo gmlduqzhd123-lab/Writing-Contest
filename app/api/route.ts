@@ -89,6 +89,7 @@ export async function POST(req: NextRequest) {
     if (a === "health")
       return reply({
         ok: !(await get("example_health")),
+        local: process.env.WF_LOCAL === "1" && !process.env.VERCEL,
         version:
           process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 8) ||
           process.env.WF_BUILD ||

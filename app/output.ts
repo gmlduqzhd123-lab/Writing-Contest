@@ -69,7 +69,12 @@ function esc(s: string) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 }
-export async function hwpx(title: string, pages: string[][]) {
+export async function hwpx(
+  title: string,
+  pages: string[][],
+  images: string[] = [],
+  format = "A4",
+) {
   const zip = (await import("jszip")).default;
   const z = await zip.loadAsync(
     await (await fetch("/paper.hwpx")).arrayBuffer(),
@@ -77,24 +82,84 @@ export async function hwpx(title: string, pages: string[][]) {
   const key = "Contents/section0.xml",
     xml = await z.file(key)!.async("string");
   let n = 1;
+  const shapes: string[] = Array(pages.length).fill("");
+  const [pw, ph] =
+    format === "B5"
+      ? [51591, 72850]
+      : format === "A5"
+        ? [41953, 59528]
+        : [59528, 84186];
+  if (images.some(Boolean)) {
+    const shape = await (await fetch("/picture.xml")).text();
+    let items = "";
+    for (const [i, url] of images.entries()) {
+      if (!url) continue;
+      const im = new Image();
+      im.src = url;
+      await im.decode();
+      const ratio = Math.min(
+        (pw - 18000) / im.naturalWidth,
+        (ph - 32500) / im.naturalHeight,
+      );
+      const pic = shape
+        .replaceAll("34016", String(Math.round(im.naturalWidth * ratio)))
+        .replaceAll("17008", String(Math.round(im.naturalHeight * ratio)))
+        .replace("1280164872", String(1280164872 + i))
+        .replace("206423049", String(206423049 + i))
+        .replace("image1", "art" + i);
+      shapes[i] =
+        '<hp:p id="' +
+        (50000 + i) +
+        '" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0">' +
+        pic +
+        "<hp:t/></hp:run></hp:p>";
+      z.file("BinData/art" + i + ".jpg", url.split(",")[1], {
+        base64: true,
+        createFolders: false,
+      });
+      items +=
+        '<opf:item id="art' +
+        i +
+        '" href="BinData/art' +
+        i +
+        '.jpg" media-type="image/jpg" isEmbeded="1"/>';
+    }
+    const manifest = "Contents/content.hpf";
+    z.file(
+      manifest,
+      (await z.file(manifest)!.async("string")).replace(
+        "</opf:manifest>",
+        items + "</opf:manifest>",
+      ),
+    );
+  }
   const block = pages
-    .map((lines, i) =>
-      lines
-        .flatMap((x) => x.split("\n"))
-        .map(
-          (text, j) =>
-            '<hp:p id="' +
-            ++n +
-            '" paraPrIDRef="0" styleIDRef="0" pageBreak="' +
-            (i > 0 && !j ? 1 : 0) +
-            '" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>' +
-            esc(text) +
-            "</hp:t></hp:run></hp:p>",
-        )
-        .join(""),
+    .map(
+      (lines, i) =>
+        lines
+          .flatMap((x) => x.split("\n"))
+          .map(
+            (text, j) =>
+              '<hp:p id="' +
+              ++n +
+              '" paraPrIDRef="0" styleIDRef="0" pageBreak="' +
+              (i > 0 && !j ? 1 : 0) +
+              '" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>' +
+              esc(text) +
+              "</hp:t></hp:run></hp:p>",
+          )
+          .join("") + shapes[i],
     )
     .join("");
-  z.file(key, xml.replace("</hs:sec>", block + "</hs:sec>"));
+  z.file(
+    key,
+    xml
+      .replace(
+        'width="59528" height="84186"',
+        'width="' + pw + '" height="' + ph + '"',
+      )
+      .replace("</hs:sec>", block + "</hs:sec>"),
+  );
   z.file("Preview/PrvText.txt", pages.flat().join("\n").slice(0, 1500));
   download(
     title + ".hwpx",

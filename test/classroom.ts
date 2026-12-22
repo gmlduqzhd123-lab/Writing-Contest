@@ -21,6 +21,11 @@ function actor() {
   };
 }
 const teachers = [actor(), actor(), actor()];
+assert.equal(
+  (await actor()("health")).local,
+  true,
+  "로컬 저장소로 실행된 서버에서만 시험하세요.",
+);
 async function setup(t) {
   await t("signup", { name: "qa" + randomUUID(), pass: randomUUID() });
   const { room } = await t("addRoom", { name: "가상 학급", count: 30 });
@@ -90,7 +95,10 @@ async function main() {
   console.log(
     "900 reviews + 30 teacher scores, 93/100 each, cross-room checks passed",
   );
-  for (const [i, r] of rooms.entries()) await teachers[i]("delete", r.args);
+  for (const [i, r] of rooms.entries()) {
+    await teachers[i]("delete", r.args);
+    await teachers[i]("eraseAccount");
+  }
 }
 main().catch((e) => {
   console.error(e);

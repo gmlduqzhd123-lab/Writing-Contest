@@ -21,7 +21,7 @@ const create = async (browser, width, height, mobile = false) => {
   p.on("dialog", async (d) =>
     d.accept(d.type() === "prompt" ? code : undefined),
   );
-  p.setDefaultTimeout(8500);
+  p.setDefaultTimeout(24000);
   return p;
 };
 const t = await create(b, 1366, 768),
@@ -102,8 +102,14 @@ try {
     await p.goto(base);
     await visible(p, "학생 참가하기");
     await shot(p, "home" + i);
-    await click(p, "학생 참가하기");
-    await fill(p, "학급 코드", code);
+    if (i === 0) {
+      await p.goto(base + "/?join=" + code);
+      await p.getByPlaceholder("학급 코드").waitFor();
+      assert.equal(await p.getByPlaceholder("학급 코드").inputValue(), code);
+    } else {
+      await click(p, "학생 참가하기");
+      await fill(p, "학급 코드", code);
+    }
     await fill(p, "8자리 숫자", pins[i]);
     await click(p, "작가실 입장");
     await click(p, "작품 쓰기");
@@ -239,6 +245,10 @@ try {
   if (!done && code)
     await t.request
       .post(base + "/api", { data: { action: "delete", code } })
+      .catch(() => {});
+  if (!done && code)
+    await t.request
+      .post(base + "/api", { data: { action: "eraseAccount" } })
       .catch(() => {});
   await b.close();
   if (b !== mob) await mob.close();

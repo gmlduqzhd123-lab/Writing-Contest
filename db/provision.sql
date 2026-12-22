@@ -10,6 +10,8 @@ revoke all on writing_festival.records from public, anon, authenticated;
 create table writing_festival.server_keys (digest text primary key);
 alter table writing_festival.server_keys enable row level security;
 revoke all on writing_festival.server_keys from public, anon, authenticated;
+create policy server_only on writing_festival.records for all to anon, authenticated using (false) with check (false);
+create policy server_only on writing_festival.server_keys for all to anon, authenticated using (false) with check (false);
 insert into writing_festival.server_keys values ('__DIGEST__');
 create function writing_festival.store(k text,op text,rev bigint,payload jsonb)
 returns jsonb language plpgsql security definer set search_path='' as $$

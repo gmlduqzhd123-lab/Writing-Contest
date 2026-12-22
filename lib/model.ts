@@ -19,6 +19,9 @@ export type Work = {
   reflection?: string[];
   versions?: string[];
   avatar?: string;
+  extraPrompt?: string;
+  paper?: boolean;
+  feedback?: string;
   version?: number;
 };
 export type Review = {
@@ -52,6 +55,7 @@ export type Options = {
   bonus: number;
   reward: number;
   anonymous: boolean;
+  blend?: boolean;
 };
 export type Contest = Options & {
   id: string;
@@ -67,6 +71,8 @@ export type Contest = Options & {
   ranks: Score[];
   created: number;
   counts?: number[];
+  votes?: Record<string, string>;
+  pick?: string;
 };
 export type Room = {
   code: string;
