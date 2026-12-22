@@ -1,0 +1,526 @@
+import { randomBytes, randomInt } from "node:crypto";
+import { z } from "zod";
+import {
+  allocate,
+  grade,
+  judging,
+  methods,
+  modes,
+  left,
+  maximum,
+  stages,
+  sum,
+  suggestions,
+  type Contest,
+  type Room,
+  type Work,
+  type Student,
+} from "./model";
+import { preset } from "./catalog";
+export const uid = () => randomBytes(10).toString("hex");
+export function check(
+  ok: unknown,
+  msg = "허용되지 않은 요청입니다.",
+): asserts ok {
+  if (!ok) throw new Error(msg);
+}
+export const clean = (v: unknown, n = 120) =>
+  z
+    .string()
+    .trim()
+    .max(n)
+    .parse(v ?? "");
+const str = z.string().trim().min(1).max(180);
+const num = (max = 100, min = 0) => z.number().int().min(min).max(max);
+export const spec = z.object({
+  name: str,
+  kind: num(11),
+  mode: z.enum(modes),
+  minutes: num(360, 1),
+  words: num(10000),
+  sentences: num(500),
+  rule: z.string().max(500),
+  limit: num(50),
+  prompts: z.array(str).min(1).max(100),
+  rubric: z
+    .array(
+      z.object({
+        label: str,
+        max: num(200, 1),
+        teacher: z.boolean().optional(),
+      }),
+    )
+    .min(1)
+    .max(12),
+  judging: z.enum(judging),
+  count: num(50, 1),
+  self: z.boolean(),
+  method: z.enum(methods),
+  weight: num(),
+  judges: z.array(str).max(60),
+  start: z.string().max(40),
+  bonus: num(),
+  reward: num(100000),
+  anonymous: z.boolean(),
+});
+export function newContest(data: any) {
+  const o = spec.parse(data);
+  check(
+    o.judging === judging[4] || maximum(o) > 0,
+    "학생 심사 항목을 한 개 이상 선택해 주세요.",
+  );
+  if (o.method === "원본 합산")
+    check(
+      [judging[0], judging[1]].includes(o.judging),
+      "원본 합산은 전원 또는 혼합 심사에서 선택해 주세요.",
+    );
+  if (o.judging === judging[3])
+    check(o.judges.length > 0, "심사위원을 선택해 주세요.");
+  o.prompts = Array.from(new Set(o.prompts));
+  return {
+    ...o,
+    id: uid(),
+    created: Date.now(),
+    stage: 0,
+    end: 0,
+    remaining: o.minutes * 60,
+    works: [],
+    tasks: {},
+    reviews: [],
+    ranks: [],
+    awards: {},
+    extras: {},
+    log: [],
+  } as Contest;
+}
+export function roster(names: string[]) {
+  return names.map((name, i) => ({
+    id: uid(),
+    pin: String(randomInt(10000000, 99999999)),
+    name: clean(name, 32) || String(i + 1) + "번",
+    absent: false,
+  }));
+}
+function shuffle<T>(a: T[]) {
+  const b = [...a];
+  for (let i = b.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [b[i], b[j]] = [b[j], b[i]];
+  }
+  return b;
+}
+export function opening(c: Contest, r: Room) {
+  check(
+    c.works.some((w) => w.approved),
+    "심사할 작품을 먼저 승인해 주세요.",
+  );
+  check(
+    c.works.every((w) => !w.submitted || w.approved),
+    "제출한 작품을 승인하거나 돌려주세요.",
+  );
+  const ids = r.roster
+    .filter(
+      (s) => !s.absent && c.works.some((w) => w.author === s.id && w.approved),
+    )
+    .map((s) => s.id);
+  c.tasks = allocate(c, ids, shuffle);
+  if (c.judging !== judging[4])
+    check(
+      c.works
+        .filter((w) => w.approved)
+        .every((w) =>
+          Object.entries(c.tasks).some(
+            ([id, a]) => id !== w.author && a.includes(w.id),
+          ),
+        ),
+      "작품마다 다른 심사위원이 한 명 이상 필요해요. 부족하면 교사 단독 심사를 이용하세요.",
+    );
+}
+const bad = /씨발|병신|꺼져|죽어|시발놈|ㅂㅅ|ㅅㅂ/;
+export function mutate(r: Room, id: string, b: any) {
+  const t = id === "teacher",
+    a = b.action;
+  const student = r.roster.find((s) => s.id === id);
+  check(t || (student && !student.absent && !r.archived));
+  if (t) {
+    if (a === "create") {
+      r.contests.unshift(newContest(b.options));
+      return;
+    }
+    if (a === "template") {
+      r.templates.unshift(spec.parse(b.options));
+      return;
+    }
+    if (a === "favorite") {
+      const v = clean(b.value, 180);
+      r.favorites = r.favorites.includes(v)
+        ? r.favorites.filter((x) => x !== v)
+        : [v, ...r.favorites];
+      return;
+    }
+    if (a === "archive") {
+      r.archived = !r.archived;
+      return;
+    }
+    if (a === "expires") {
+      r.expires = clean(b.value, 10);
+      return;
+    }
+    if (a === "newStudent") {
+      check(r.roster.length < 50);
+      r.roster.push(...roster([b.name]));
+      return;
+    }
+    if (a === "roster") {
+      const s = r.roster.find((x) => x.id === b.sid);
+      check(s);
+      if (b.op === "reset") s.pin = roster([""])[0].pin;
+      else if (b.op === "rename") s.name = clean(b.name, 32) || s.name;
+      else {
+        check(
+          !r.contests.some((c) => [2, 3].includes(c.stage)),
+          "심사를 마치거나 글쓰기 단계로 돌아간 뒤 변경하세요.",
+        );
+        s.absent = !s.absent;
+      }
+      return;
+    }
+  }
+  const c = r.contests.find((c) => c.id === b.cid);
+  check(c, "대회를 찾을 수 없어요.");
+  const work = c.works.find((w) => w.id === b.work);
+  const mine = c.works.find((w) => w.author === id);
+  const log = (s: string) => c.log.unshift(new Date().toISOString() + " " + s);
+  if (t && a === "next") {
+    check(b.stage === c.stage && c.stage < 6, "현재 단계를 다시 확인하세요.");
+    if (!c.stage) c.end = Date.now() + c.remaining * 1000;
+    if (c.stage === 1) opening(c, r);
+    if (c.stage === 3) {
+      const ranks = grade(c);
+      check(
+        ranks.every((s) => !s.missing),
+        "누락된 심사가 있습니다. 미완료 심사를 보완해 주세요.",
+      );
+      c.ranks = ranks;
+      c.awards = suggestions(c);
+    }
+    if (c.stage === 4)
+      check(
+        Object.values(c.awards).some(Boolean),
+        "한 작품 이상 시상해 주세요.",
+      );
+    log(stages[++c.stage]);
+    return;
+  }
+  if (t && a === "back") {
+    check(c.stage > 0 && b.stage === c.stage);
+    if (c.stage === 2) {
+      c.tasks = {};
+      c.reviews = [];
+      c.end = 0;
+      c.remaining = c.minutes * 60;
+    }
+    if (c.stage === 4) {
+      c.awards = {};
+      c.ranks = [];
+    }
+    log("단계 변경 · " + stages[--c.stage]);
+    return;
+  }
+  if (t && a === "settings" && c.stage < 2) {
+    const o = spec.parse(b.options);
+    newContest(o);
+    check(
+      c.works.every((w) => o.prompts.includes(w.prompt)),
+      "학생이 선택한 글감을 삭제할 수 없습니다.",
+    );
+    Object.assign(c, o);
+    if (!c.stage) c.remaining = c.minutes * 60;
+    log("대회 설정 변경");
+    return;
+  }
+  if (t && a === "clock" && c.stage === 1) {
+    c.remaining = left(c) + (b.more ? 300 : 0);
+    c.end = c.end && !b.more ? 0 : Date.now() + c.remaining * 1000;
+    return;
+  }
+  if (
+    t &&
+    a === "paper" &&
+    c.stage === 1 &&
+    [modes[2], modes[3]].includes(c.mode)
+  ) {
+    r.roster
+      .filter((s) => !s.absent && !c.works.some((w) => w.author === s.id))
+      .forEach((s, i) => {
+        c.works.push({
+          author: s.id,
+          id: uid(),
+          title: s.name + "의 종이 작품",
+          body: "",
+          pen: "작가 " + (c.works.length + 1),
+          picture: "",
+          prompt: c.prompts[i % c.prompts.length],
+          submitted: true,
+          approved: false,
+        });
+      });
+    c.works.forEach((w) => {
+      if (!w.body && !w.picture && w.title.endsWith("의 종이 작품"))
+        w.title = "종이 작품 " + w.id.slice(-5).toUpperCase();
+    });
+    return;
+  }
+  if (t && a === "approve" && c.stage === 1) {
+    for (const w of c.works.filter(
+      (w) => w.submitted && (b.all || w === work),
+    )) {
+      w.approved = !b.refuse;
+      w.submitted = !b.refuse;
+    }
+    return;
+  }
+  if (!t && ["draft", "submit"].includes(a)) {
+    check(
+      c.stage === 1 && !mine?.submitted,
+      "이미 제출했거나 글쓰기 시간이 아닙니다.",
+    );
+    const pen = clean(b.pen, 24),
+      prompt = clean(b.prompt, 180);
+    check(
+      pen &&
+        !bad.test(pen) &&
+        !c.works.some(
+          (w) =>
+            w !== mine &&
+            w.pen.normalize().toLowerCase() === pen.normalize().toLowerCase(),
+        ),
+      "다른 필명을 사용해 주세요.",
+    );
+    check(c.prompts.includes(prompt), "글감을 골라 주세요.");
+    check(
+      !c.limit ||
+        c.works.filter((w) => w !== mine && w.prompt === prompt).length <
+          c.limit,
+      "마감된 글감입니다.",
+    );
+    check(
+      !mine || b.version === mine.version,
+      "다른 창의 수정본이 있어요. 새로고침 후 확인해 주세요.",
+    );
+    const submitted = a === "submit";
+    const title = clean(b.title),
+      body = clean(b.body, 18000),
+      picture = clean(b.picture, 24);
+    if (submitted) {
+      check(title, "제목을 입력하세요.");
+      check(
+        c.mode === modes[2] ||
+          (c.mode === modes[1] && picture) ||
+          (c.mode === modes[0] && body) ||
+          (c.mode === modes[3] && (body || picture || b.paper)),
+        "작성 방법에 맞게 글이나 사진을 제출하세요.",
+      );
+    }
+    const data = {
+      id: mine?.id || uid(),
+      author: id,
+      version: (mine?.version || 0) + 1,
+      pen,
+      prompt,
+      avatar: clean(b.avatar, 8),
+      title,
+      body,
+      picture,
+      submitted,
+      approved: false,
+    };
+    if (mine) Object.assign(mine, data);
+    else c.works.push(data);
+    return;
+  }
+  if (a === "review") {
+    check(
+      [2, 3].includes(c.stage) &&
+        work?.approved &&
+        (t || c.tasks[id]?.includes(work.id)),
+    );
+    const marks = z.array(num(200)).parse(b.marks);
+    const maxima =
+      t && c.method === methods[1]
+        ? [200]
+        : c.rubric.filter((v) => t || !v.teacher).map((v) => v.max);
+    check(
+      maxima.length === marks.length && marks.every((n, i) => n <= maxima[i]),
+      "심사 점수를 확인하세요.",
+    );
+    const note = clean(b.note, 500);
+    check(note, "한 줄 평을 작성하세요.");
+    const reviews = c.reviews.filter((x) => x.by === id && x.work !== work.id);
+    const points = sum(marks);
+    const flag = [
+      bad.test(note) && "표현 확인",
+      reviews.some((x) => x.note === note) && "반복 문구",
+      reviews.length >= 3 &&
+        reviews.every((x) => x.points === points) &&
+        "같은 점수",
+      !t && b.seconds < 5 && "읽기 시간",
+      (!points || points === maximum(c, t)) && "점수 확인",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    c.reviews = c.reviews.filter((x) => x.by !== id || x.work !== work.id);
+    c.reviews.push({
+      by: id,
+      work: work.id,
+      marks,
+      note,
+      flag,
+      points,
+      invalid: false,
+      hidden: bad.test(note),
+    });
+    return;
+  }
+  if (t && a === "moderate" && [2, 3].includes(c.stage)) {
+    const rev = c.reviews.find((x) => x.work === b.work && x.by === b.by);
+    check(rev);
+    if (b.hide) rev.hidden = !rev.hidden;
+    else rev.invalid = !rev.invalid;
+    log("심사 확인 " + b.work);
+    return;
+  }
+  if (t && a === "supplement" && [2, 3].includes(c.stage) && work?.approved) {
+    const tasks = c.tasks[b.sid];
+    check(
+      tasks?.includes(work.id) &&
+        r.roster.some((x) => x.id === b.sid) &&
+        b.sid !== work.author,
+    );
+    const to = c.tasks[b.to];
+    check(
+      to && !to.includes(work.id) && b.to !== work.author,
+      "다른 심사위원을 골라 주세요.",
+    );
+    c.tasks[b.sid] = tasks.filter((k) => k !== work.id);
+    to.push(work.id);
+    log("보완 심사 배정");
+    return;
+  }
+  if (t && a === "extra" && work && c.stage === 3) {
+    c.extras[work.id] = num(c.bonus).parse(b.value);
+    log("가산점 변경");
+    return;
+  }
+  if (t && a === "award" && work?.approved && c.stage === 4) {
+    c.awards[work.id] = clean(b.value, 30);
+    log("시상 변경");
+    return;
+  }
+  if (!t && mine?.approved && c.stage === 6 && a === "reflect") {
+    mine.reflection = z.array(z.string().max(1500)).length(6).parse(b.answers);
+    const value = clean(b.text, 18000);
+    if (value && value !== mine.revision) {
+      mine.versions = [...(mine.versions || []), value].slice(-5);
+      mine.revision = value;
+    }
+    return;
+  }
+  check(false, "이 단계에서는 사용할 수 없습니다.");
+}
+export function view(r: Room, id: string) {
+  if (id === "teacher") return r;
+  const s = r.roster.find((s) => s.id === id);
+  check(s && !s.absent && !r.archived, "선생님께 입장 상태를 확인해 주세요.");
+  return {
+    name: r.name,
+    code: r.code,
+    unit: r.unit,
+    roster: [{ id, name: s.name }],
+    contests: r.contests
+      .filter((c) => c.stage || c.start)
+      .map((c) => {
+        const mine = c.works.find((w) => w.author === id);
+        const tasks = c.tasks[id] || [];
+        const show = c.stage >= 5;
+        const options = spec.parse(c);
+        return {
+          ...options,
+          judges: [],
+          id: c.id,
+          stage: c.stage,
+          end: c.end,
+          remaining: c.remaining,
+          counts: c.prompts.map(
+            (p) => c.works.filter((w) => w.prompt === p).length,
+          ),
+          tasks: { [id]: tasks },
+          works: c.works.flatMap((w): any[] =>
+            w === mine
+              ? [w]
+              : w.approved &&
+                  ((c.stage >= 2 && tasks.includes(w.id)) ||
+                    (show && c.awards[w.id]))
+                ? [
+                    {
+                      id: w.id,
+                      title: w.title,
+                      body: w.body,
+                      picture: w.picture,
+                      prompt: w.prompt,
+                      pen:
+                        !c.anonymous || (show && c.awards[w.id]) ? w.pen : "",
+                      approved: true,
+                    },
+                  ]
+                : [],
+          ),
+          reviews: c.reviews.flatMap((v): any[] =>
+            v.by === id
+              ? [v]
+              : show && v.work === mine?.id && !v.hidden && !v.invalid
+                ? [
+                    {
+                      note: v.note,
+                      by: v.by === "teacher" ? "teacher" : "peer",
+                      marks: v.marks,
+                    },
+                  ]
+                : [],
+          ),
+          awards: show ? c.awards : {},
+          ranks: show
+            ? c.ranks
+                .filter((x) => x.work === mine?.id)
+                .map(({ rank, ...x }) => x)
+            : [],
+        };
+      }),
+  };
+}
+export function demo(r: Room) {
+  const c = newContest({
+    ...preset(0),
+    weight: 0,
+    name: "제1회 우리 반 이야기 축제",
+  });
+  c.stage = 1;
+  c.end = Date.now() + 4800000;
+  c.works = r.roster.map((s, i) => ({
+    id: uid(),
+    author: s.id,
+    title: ["첫 박수", "달빛 우체통", "파란 운동화", "어제의 나에게"][i],
+    body: [
+      "무대 위에 서니 가사가 하나도 떠오르지 않았다. 그때 맨 앞줄의 친구가 박자를 맞춰 손뼉을 쳤다. 나도 한 소절을 시작했다.",
+      "보름달이 뜨면 우체통이 반짝인다. 나는 지난해 이사 간 친구에게 처음으로 편지를 썼다.",
+      "운동장 끝에서 마지막 주자가 달려왔다. 나는 친구 옆에서 결승선까지 함께 걸었다.",
+      "어제는 자전거를 타다 여섯 번이나 넘어졌다. 오늘은 손을 놓아도 씽씽 달렸다. 어제의 내가 포기하지 않아 참 다행이다.",
+    ][i],
+    pen: ["바다", "나무", "보리", "토리"][i],
+    picture: "",
+    prompt: c.prompts[1],
+    submitted: true,
+    approved: false,
+  }));
+  r.contests.push(c);
+}

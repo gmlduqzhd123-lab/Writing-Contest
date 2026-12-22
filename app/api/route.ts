@@ -1,0 +1,352 @@
+import { NextRequest, NextResponse } from "next/server";
+import { randomInt } from "node:crypto";
+import { change, get, hash, password, sign, verify } from "../../lib/store";
+import {
+  uid,
+  check,
+  clean,
+  roster,
+  mutate,
+  view,
+  demo,
+  spec,
+} from "../../lib/engine";
+import type { Room } from "../../lib/model";
+import { z } from "zod";
+import sharp from "sharp";
+function launch(r: Room) {
+  for (const c of r.contests)
+    if (c.stage === 0 && c.start && Date.parse(c.start) <= Date.now()) {
+      c.stage = 1;
+      c.end = Date.parse(c.start) + c.minutes * 60000;
+      c.start = "";
+      c.log.unshift("예약 시작");
+    }
+  return r;
+}
+const backupKey = (r: Room) => "example_" + hash(r.owner + r.code);
+
+export const runtime = "nodejs";
+export const maxDuration = 60;
+const cookie = "wf_user";
+const limits = new Map<string, { count: number; until: number }>();
+function reply(data: any, status = 200, session?: any) {
+  const r = NextResponse.json(data, {
+    status,
+    headers: { "Cache-Control": "private,no-store" },
+  });
+  if (session === null) r.cookies.delete(cookie);
+  if (session)
+    r.cookies.set(cookie, sign({ ...session, until: Date.now() + 43200000 }), {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: !!process.env.VERCEL,
+      maxAge: 43200,
+      path: "/",
+    });
+  return r;
+}
+function allow(r: Room, s: any) {
+  check(
+    r &&
+      (!s.room
+        ? r.owner === s.teacher
+        : r.code === s.room &&
+          r.roster.some((x) => x.id === s.id && hash(x.pin) === s.proof)),
+    "입장 권한이 없습니다.",
+  );
+  if (s.room)
+    check(
+      !r.expires ||
+        new Date(r.expires + "T23:59:59+09:00").getTime() > Date.now(),
+      "입장 기간이 끝났습니다.",
+    );
+}
+async function account(id: string) {
+  const user = await get("account_" + id);
+  check(user, "다시 로그인해 주세요.");
+  return { teacher: true, name: user.name, rooms: user.rooms };
+}
+export async function POST(req: NextRequest) {
+  try {
+    const origin = req.headers.get("origin");
+    check(!origin || new URL(origin).host === req.headers.get("host"));
+    check(
+      req.headers.get("content-type")?.startsWith("application/json") &&
+        Number(req.headers.get("content-length") || 0) < 3800000,
+    );
+    const b = await req.json(),
+      a = b.action;
+    const s = verify(req.cookies.get(cookie)?.value || "");
+    if (a === "logout") return reply({}, 200, null);
+    if (a === "eraseAccount" && s?.teacher) {
+      await change("account_" + s.teacher, (v) => {
+        check(v && !v.rooms.length, "모든 학급을 먼저 삭제하세요.");
+        return null;
+      });
+      return reply({}, 200, null);
+    }
+    if (a === "health")
+      return reply({
+        ok: !(await get("example_health")),
+        version:
+          process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 8) ||
+          process.env.WF_BUILD ||
+          "local",
+      });
+    if (a === "session" && !s) return reply({});
+    if (["login", "signup", "join", "demo", "google"].includes(a)) {
+      const key = (req.headers.get("x-real-ip") || "local") + a;
+      let item = limits.get(key);
+      if (!item || item.until < Date.now()) {
+        item = { count: 0, until: Date.now() + 60000 };
+        limits.set(key, item);
+      }
+      check(
+        ++item.count <= (a === "join" ? 130 : 15),
+        "잠시 후 다시 시도해 주세요.",
+      );
+    }
+    if (a === "join") {
+      const code = clean(b.code, 10).toUpperCase();
+      check(/^[A-Z0-9]{6}$/.test(code), "참가 코드 6자리를 확인하세요.");
+      const r: Room = await get("class_" + code);
+      const st = r?.roster.find((x) => x.pin === clean(b.pin, 8));
+      check(st, "참가 코드와 개인 입장번호를 확인하세요.");
+      const token = { room: r.code, id: st.id, proof: hash(st.pin) };
+      allow(r, token);
+      return reply({ room: view(r, st.id), student: st.id }, 200, token);
+    }
+    if (["signup", "login", "google", "demo"].includes(a)) {
+      let name = clean(b.name, 48).toLowerCase(),
+        teacher = hash("user/" + name);
+      if (a === "google") {
+        const profile = await (
+          await fetch(
+            "https://oauth2.googleapis.com/tokeninfo?id_token=" +
+              encodeURIComponent(clean(b.credential, 5000)),
+          )
+        ).json();
+        check(
+          process.env.NEXT_PUBLIC_GOOGLE_ID &&
+            profile.aud === process.env.NEXT_PUBLIC_GOOGLE_ID &&
+            profile.email_verified === "true" &&
+            +profile.exp > Date.now() / 1000,
+          "구글 계정을 확인하세요.",
+        );
+        name = profile.email;
+        teacher = hash("google/" + profile.sub);
+        await change("account_" + teacher, (v) => v || { name, rooms: [] });
+      } else if (a === "demo") {
+        teacher = uid();
+        name = "체험 선생님";
+        await change("account_" + teacher, () => ({
+          name,
+          rooms: [],
+          demo: true,
+        }));
+      } else {
+        const pass = clean(b.pass, 120);
+        check(
+          name.length >= 3 && pass.length >= 8,
+          "아이디 3자, 비밀번호 8자 이상 입력하세요.",
+        );
+        const secret = await password(pass, teacher);
+        if (a === "signup")
+          await change("account_" + teacher, (v) => {
+            check(!v, "이미 사용 중인 아이디예요.");
+            return { name, secret, rooms: [] };
+          });
+        else
+          check(
+            (await get("account_" + teacher))?.secret === secret,
+            "아이디 또는 비밀번호를 확인하세요.",
+          );
+      }
+      if (a !== "demo") return reply(await account(teacher), 200, { teacher });
+      return await addRoom(
+        teacher,
+        { name: "별빛 작가반", count: 4, grade: "5", unit: "별", demo: true },
+        { teacher },
+      );
+    }
+    check(s, "로그인 후 다시 시도해 주세요.");
+    const teacher = s.teacher;
+    if (teacher && ["addRoom", "read", "session"].includes(a))
+      check(await get("account_" + teacher), "계정을 확인하세요.");
+    if (a === "session" && teacher) return reply(await account(teacher));
+    if (teacher && a === "addRoom") return await addRoom(teacher, b);
+    const code = s.room || clean(b.code, 6);
+    check(/^[A-Z0-9]{6}$/.test(code));
+    const key = "class_" + code,
+      id = teacher ? "teacher" : s.id;
+    if (teacher && ["backup", "restore"].includes(a)) {
+      const room: Room = await get(key);
+      allow(room, s);
+      const copy = backupKey(room);
+      if (a === "backup") {
+        await change(copy, () => room);
+        return reply({ room });
+      }
+      const snap = await get(copy);
+      allow(snap, s);
+      const restored = await change(key, (v) => {
+        allow(v, s);
+        return {
+          ...snap,
+          uploads: Array.from(
+            new Set([...(snap.uploads || []), ...(v.uploads || [])]),
+          ),
+        };
+      });
+      return reply({ room: restored });
+    }
+    if (a === "delete" && teacher) {
+      const room: Room = await get(key);
+      allow(room, s);
+      const images = new Set([
+        ...(room.uploads || []),
+        ...room.contests
+          .flatMap((c) => c.works.map((w) => w.picture))
+          .filter(Boolean),
+      ]);
+      for (const image of images)
+        await change("image_" + image, (v) => {
+          check(!v || v.room === code);
+          return null;
+        });
+      if (await get(backupKey(room))) await change(backupKey(room), () => null);
+      await change(key, (r) => {
+        allow(r, s);
+        return null;
+      });
+      await change("account_" + teacher, (x) => ({
+        ...x,
+        rooms: x.rooms.filter((t) => t.code !== code),
+      }));
+      return reply(await account(teacher));
+    }
+    const display = (r: Room) => ({ room: view(r, id), student: s.id });
+    if (["session", "read", "photo", "upload"].includes(a)) {
+      let r: Room = await get(key);
+      allow(r, s);
+      if (
+        r.contests.some(
+          (c) => c.stage === 0 && c.start && Date.parse(c.start) <= Date.now(),
+        )
+      )
+        r = await change(key, (v) => {
+          allow(v, s);
+          return launch(v);
+        });
+      const data = display(r);
+      if (a === "upload") {
+        check(s.id && r.contests.some((c) => c.id === b.cid && c.stage === 1));
+        const photo = clean(b.photo, 1250000);
+        check(
+          /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo),
+          "사진 크기를 줄여 주세요.",
+        );
+        const picture = uid();
+        const buf = await sharp(Buffer.from(photo.split(",")[1], "base64"), {
+          limitInputPixels: 4000000,
+        })
+          .rotate()
+          .jpeg({ quality: 83 })
+          .toBuffer();
+        await change(key, (v) => {
+          allow(v, s);
+          const imgs: string[] = v.uploads || [];
+          check(imgs.length < 600, "학급 사진 한도에 도달했습니다.");
+          v.uploads = [...imgs, picture];
+          return v;
+        });
+        await change("image_" + picture, () => ({
+          room: code,
+          owner: s.id,
+          photo: "data:image/jpeg;base64," + buf.toString("base64"),
+        }));
+        return reply({ picture });
+      }
+      if (a === "photo") {
+        check(
+          data.room.contests.some((c) =>
+            c.works.some((w) => w.picture === b.picture && w.picture),
+          ),
+        );
+        const img = await get("image_" + clean(b.picture, 20));
+        check(img?.room === code);
+        return reply({ photo: img.photo });
+      }
+      return reply(data);
+    }
+    if (["draft", "submit"].includes(a) && b.picture) {
+      const img = await get("image_" + clean(b.picture, 20));
+      check(img && img.room === code && img.owner === s.id);
+    }
+    const r = await change(key, (v: Room) => {
+      allow(v, s);
+      mutate(launch(v), id, b);
+      return v;
+    });
+    return reply(display(r));
+  } catch (e: any) {
+    if (e instanceof z.ZodError)
+      return reply(
+        { error: "입력값을 확인하세요. " + e.issues[0]?.path.join(" ") },
+        400,
+      );
+    const msg = e?.message || "";
+    return reply(
+      {
+        error: /[가-힣]/.test(msg)
+          ? msg
+          : "요청을 처리하지 못했어요. 연결 상태를 확인하세요.",
+      },
+      400,
+    );
+  }
+}
+async function addRoom(teacher: string, b: any, token?: any) {
+  const name = clean(b.name, 45);
+  check(name, "학급 이름을 입력하세요.");
+  const count = z.number().int().min(1).max(50).parse(b.count);
+  const names = Array.from({ length: count }, (_, i) =>
+    clean(b.names?.[i], 32),
+  );
+  const code = Array.from(
+    { length: 6 },
+    () => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[randomInt(32)],
+  ).join("");
+
+  const pupils = roster(names);
+  while (new Set(pupils.map((x) => x.pin)).size < count)
+    pupils.forEach((x) => (x.pin = roster([""])[0].pin));
+  const r: Room = {
+    code,
+    name,
+    owner: teacher,
+    grade: clean(b.grade, 12),
+    unit: clean(b.unit, 12) || "별",
+    roster: pupils,
+    archived: false,
+    contests: [],
+    templates: [],
+    favorites: [],
+    expires: "",
+  };
+  if (token) demo(r);
+  if (b.import) {
+    const options = spec.parse(b.import);
+    r.templates.push(options);
+  }
+  await change("class_" + code, (v) => {
+    check(!v, "코드를 다시 발급해 주세요.");
+    return r;
+  });
+  await change("account_" + teacher, (x) => ({
+    ...x,
+    rooms: [{ name, code }, ...x.rooms],
+  }));
+  return reply({ ...(await account(teacher)), room: r }, 200, token);
+}

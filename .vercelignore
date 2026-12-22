@@ -1,0 +1,10 @@
+.git
+.env*
+.local
+.data
+test
+.next
+node_modules
+*.log
+*.tsbuildinfo
+db
