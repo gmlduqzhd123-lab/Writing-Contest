@@ -104,7 +104,11 @@ try {
   );
   await click(s, "작품 제출");
   await s.getByText(/제출 완료/).waitFor();
-  await api(t, "paper");
+  const papers = (await api(t, "paper")).room.contests[0].works.filter(
+    (w) => w.paper && !w.submitted,
+  );
+  for (const w of papers)
+    await api(t, "paperState", { work: w.id, value: "회수" });
   await api(t, "approve", { all: true });
   await api(t, "next", { stage: 1 });
   await click(s, "대회 새로고침");

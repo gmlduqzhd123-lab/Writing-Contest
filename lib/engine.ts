@@ -10,6 +10,7 @@ import {
   allocate,
   allowedReview,
   limits,
+  lateOpen,
   grade,
   judging,
   methods,
@@ -202,6 +203,30 @@ function hashNote(v: Review) {
     .digest("hex")
     .slice(0, 20);
 }
+export function proof(c: Contest, w: Work, s?: Student) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        w.id,
+        w.title,
+        w.pen,
+        w.body,
+        w.revision,
+        w.picture,
+        w.photos,
+        s?.name,
+        s?.bio,
+        s?.consent,
+        allNotes(c)
+          .filter(
+            (v) => v.work === w.id && v.by !== w.author && allowedReview(c, v),
+          )
+          .map((v) => v.note)
+          .sort(),
+      ]),
+    )
+    .digest("hex");
+}
 function stripped(c: Contest): Contest {
   return { ...c, checkpoint: undefined, earlier: undefined, points: undefined };
 }
@@ -235,16 +260,22 @@ export function mutate(r: Room, id: string, b: any) {
   check(t || (student && !student.absent && !r.archived));
   if (!t && student) {
     student.seen = Date.now();
-    if (a === "help") {
-      student.help = clean(b.text, 160);
-      return;
-    }
     if (a === "goalText") {
       student.goalText = clean(b.text, 150);
       return;
     }
     if (a === "profile") {
-      student.bio = clean(b.text, 120);
+      const bio = clean(b.text, 120);
+      if (bio !== student.bio) {
+        for (const c of r.contests)
+          for (const w of c.works)
+            if (w.author === id) {
+              delete w.finalStamp;
+              delete w.finalAt;
+              if (r.exhibits) delete r.exhibits[w.id];
+            }
+      }
+      student.bio = bio;
       return;
     }
   }
@@ -260,25 +291,26 @@ export function mutate(r: Room, id: string, b: any) {
       .parse(b.list);
     return;
   }
-  if (t && a === "notice") {
+  if (t && a === "roomNotice") {
     r.notice = clean(b.text, 240);
     return;
   }
   if (t && a === "logoutAll") {
     r.roster.forEach((s) => {
+      if (b.grace && s.session) {
+        s.logoutAt = Date.now() + 30000;
+        return;
+      }
+      delete s.logoutAt;
       s.session = uid();
       s.seen = 0;
     });
     return;
   }
-  if (
-    t &&
-    ["direct", "resolve", "disconnect", "observe", "consent"].includes(a)
-  ) {
+  if (t && ["disconnect", "observe", "consent"].includes(a)) {
     const s = r.roster.find((x) => x.id === b.sid);
     check(s);
-    if (a === "direct") s.message = clean(b.text, 220);
-    if (a === "resolve") s.help = "";
+
     if (a === "observe") {
       const text = clean(b.text, 1200);
       check(text, "관찰 내용을 적어 주세요.");
@@ -298,7 +330,17 @@ export function mutate(r: Room, id: string, b: any) {
         ...notes,
       ];
     }
-    if (a === "consent") s.consent = !!b.value;
+    if (a === "consent") {
+      s.consent = !!b.value;
+      if (!s.consent)
+        for (const c of r.contests)
+          for (const w of c.works)
+            if (w.author === s.id) {
+              delete w.finalStamp;
+              delete w.finalAt;
+              if (r.exhibits) delete r.exhibits[w.id];
+            }
+    }
     if (a === "disconnect") {
       s.session = uid();
       s.seen = 0;
@@ -323,6 +365,17 @@ export function mutate(r: Room, id: string, b: any) {
     }
     if (a === "archive") {
       r.archived = !r.archived;
+      if (r.archived) {
+        for (const ex of Object.values(r.exhibits || {})) {
+          delete ex.token;
+          delete ex.until;
+        }
+        for (const s of r.roster) {
+          s.session = uid();
+          s.seen = 0;
+          delete s.logoutAt;
+        }
+      }
       return;
     }
     if (a === "expires") {
@@ -364,9 +417,173 @@ export function mutate(r: Room, id: string, b: any) {
   const mine = c.works.find((w) => w.author === id);
   const log = (s: string) => c.log.unshift(new Date().toISOString() + " " + s);
   const peer = r.roster.find((x) => x.id === b.sid);
-  const late = !!c.late?.includes(id);
+  if (
+    (t && ["direct", "resolve", "notice"].includes(a)) ||
+    (!t && ["help", "ack"].includes(a))
+  ) {
+    check(!c.stored && (t || c.stage > 0));
+    const at = Date.now(),
+      sid = t ? peer?.id : id;
+    let text = "";
+    if (a === "notice") {
+      text = c.bulletin = clean(b.text, 240);
+      for (const line of Object.values(c.signals || {})) delete line.noticeRead;
+    } else {
+      check(sid);
+      const line = ((c.signals ??= {})[sid] ??= {});
+      if (a === "help") {
+        text = line.help = clean(b.text, 160);
+        line.helpAt = at;
+      }
+      if (a === "resolve") {
+        line.help = "";
+        line.helpAt = undefined;
+      }
+      if (a === "direct") {
+        text = line.message = clean(b.text, 220);
+        line.readAt = undefined;
+      }
+      if (a === "ack") {
+        if (b.message === line.message && line.message) line.readAt = at;
+        if (b.notice === c.bulletin && c.bulletin) line.noticeRead = at;
+        return;
+      }
+    }
+    c.messages = [
+      { kind: a, at, sid: a === "notice" ? undefined : sid, text },
+      ...(c.messages || []),
+    ].slice(0, 200);
+    return;
+  }
+  const late = lateOpen(c, id);
+  if (
+    t &&
+    (a === "next" || a === "finalRound") &&
+    [1, 2, 3].includes(c.stage)
+  ) {
+    const waiting = c.late?.filter(
+      (sid) =>
+        lateOpen(c, sid) &&
+        !c.works.some((w) => w.author === sid && w.submitted),
+    );
+    check(
+      !waiting?.length,
+      "추가 제출을 기다리는 학생이 있어요. 제출 또는 취소 후 진행하세요.",
+    );
+    if (a === "finalRound")
+      check(
+        !c.works.some((w) => w.submitted && !w.approved),
+        "추가 제출작을 확인하세요.",
+      );
+  }
   if (["scan", "defer", "paperState"].includes(a))
     check(!c.suspended && !c.stored, "수업 재개 후 진행해 주세요.");
+  if (t && a === "unlist" && work) {
+    if (r.exhibits) delete r.exhibits[work.id];
+    return;
+  }
+  if (
+    work?.approved &&
+    c.stage >= 5 &&
+    ["exhibit", "share", "cheer", "line"].includes(a)
+  ) {
+    const author = r.roster.find((s) => s.id === work.author),
+      stamp = proof(c, work, author);
+    check(
+      author?.consent && work.finalStamp === stamp && !r.archived,
+      "동의와 최종 검수를 확인하세요.",
+    );
+    const items = (r.exhibits ??= {}),
+      ex = items[work.id];
+    if (t && a === "exhibit") {
+      check(
+        stamp === b.proof && (work.revision || work.body),
+        "최종 글을 확인하세요.",
+      );
+      items[work.id] = {
+        label: z
+          .enum(["우리 반 작품", "이달의 작가", "명예의 전당"])
+          .parse(b.label),
+        term: clean(b.term, 30) || "우리 반",
+        stamp,
+        cheers: [],
+        lines: {},
+      };
+      return;
+    }
+    check(ex?.stamp === stamp);
+    if (t && a === "share") {
+      if (b.enable) {
+        check(
+          b.consent === true && b.proof === stamp,
+          "외부 공유 동의를 먼저 확인하세요.",
+        );
+        ex.token = randomBytes(24).toString("hex");
+        ex.until = Date.now() + 7 * 86400000;
+      } else {
+        delete ex.token;
+        delete ex.until;
+      }
+      return;
+    }
+    check(!t && work.author !== id);
+    if (a === "cheer") {
+      ex.cheers = ex.cheers.includes(id)
+        ? ex.cheers.filter((x) => x !== id)
+        : [...ex.cheers, id];
+      return;
+    }
+    if (a === "line") {
+      const text = clean(b.text, 200);
+      check((work.revision || work.body).includes(text));
+      ex.lines[id] = text;
+      return;
+    }
+    check(false);
+  }
+  if (t && a === "proof" && c.stage >= 5 && work?.approved && !c.stored) {
+    const author = r.roster.find((x) => x.id === work.author);
+    check(author?.consent, "수록 동의를 먼저 확인하세요.");
+    const stamp = proof(c, work, author);
+    check(
+      stamp === b.proof,
+      "변경된 내용이 있어요. 새로고침 후 다시 확인하세요.",
+    );
+    check(
+      work.body || work.revision || work.picture,
+      "원고 또는 사진을 먼저 등록하세요.",
+    );
+    if (r.exhibits && (b.cancel || work.finalStamp !== stamp))
+      delete r.exhibits[work.id];
+    work.finalStamp = b.cancel ? undefined : stamp;
+    work.finalAt = b.cancel ? undefined : Date.now();
+    log("작품집 검수 " + (b.cancel ? "취소" : "완료"));
+    return;
+  }
+  if (t && a === "undoBatch") {
+    const batch = c.batch;
+    check(
+      batch &&
+        batch.id === b.batch &&
+        batch.stage === c.stage &&
+        Date.now() - batch.at <= 300000,
+      "같은 단계에서 5분 이내에만 취소할 수 있어요.",
+    );
+    const list = allNotes(c).filter((v) => v.batchId === batch.id);
+    check(
+      list.length === batch.count,
+      "다시 검토한 의견이 있어 개별 변경이 필요합니다.",
+    );
+    for (const v of list) {
+      v.locked = v.wasLocked;
+      v.approved = false;
+      delete v.batchId;
+      delete v.wasLocked;
+    }
+    delete c.batch;
+    log("일괄 승인 취소");
+    return;
+  }
   if (t && a === "publishBatch" && c.stage >= 2) {
     const refs = z
       .array(
@@ -395,6 +612,7 @@ export function mutate(r: Room, id: string, b: any) {
             (v.note === refs[i][3] &&
               (v.improve || "") === refs[i][4] &&
               (v.quote || "") === refs[i][5])) &&
+          !v.approved &&
           v.by !== "teacher" &&
           reviewGroup(c, v) === "일반" &&
           !v.invalid &&
@@ -403,7 +621,16 @@ export function mutate(r: Room, id: string, b: any) {
       ),
       "검토가 필요한 평이 포함되어 있어요. 다시 확인해 주세요.",
     );
+    check(new Set(items).size === items.length);
+    c.batch = {
+      id: uid(),
+      at: Date.now(),
+      count: items.length,
+      stage: c.stage,
+    };
     for (const v of items) {
+      v!.batchId = c.batch.id;
+      v!.wasLocked = v!.locked;
       v!.approved = true;
       v!.locked = true;
     }
@@ -418,18 +645,40 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (t && a === "paperState" && work) {
-    work.handoff = z.enum(["준비", "배부", "회수"]).parse(b.value);
+    check(
+      c.stage === 1 &&
+        (work.paper || work.picture || work.title.startsWith("종이 작품")) &&
+        !work.approved,
+      "승인 전 종이 작품만 변경할 수 있습니다.",
+    );
+    const state = z.enum(["준비", "배부", "작성 중", "회수"]).parse(b.value);
+    check(
+      !work.submitted || state === "회수",
+      "회수를 취소하려면 작품을 돌려주세요.",
+    );
+    if (state === "회수") {
+      work.submitted = true;
+      work.activity = Date.now();
+      work.version = (work.version || 0) + 1;
+    }
+    work.handoff = state;
     return;
   }
   if (t && a === "scan" && peer && c.stage === 1) {
     const w = c.works.find((w) => w.author === peer.id);
     check(
-      !w?.submitted && !w?.body && !w?.picture && !w?.plan?.some(Boolean),
+      (!w?.submitted || w.paper || w.title.startsWith("종이 작품")) &&
+        !w?.approved &&
+        !w?.body &&
+        !w?.picture &&
+        !w?.plan?.some(Boolean),
       "학생의 기존 원고를 먼저 확인하세요.",
     );
     const pics = z.array(z.string().length(20)).min(1).max(5).parse(b.images);
     const item = {
-      title: clean(b.title) || "종이 작품",
+      title: clean(b.title) || w?.title || "종이 작품",
+      paper: true,
+      handoff: "회수",
       pen: w?.pen || "작가 " + (r.roster.indexOf(peer) + 1),
       prompt: w?.prompt || c.prompts[0],
       picture: pics[0],
@@ -512,6 +761,10 @@ export function mutate(r: Room, id: string, b: any) {
         "고쳐쓰기와 되돌아보기를 먼저 완료해 주세요.",
       );
     c.stored = !c.stored;
+    if (c.stored) {
+      c.bulletin = "";
+      c.signals = {};
+    }
     return;
   }
   check(!c.suspended && !c.stored, "선생님이 수업을 잠시 멈췄어요.");
@@ -539,6 +792,9 @@ export function mutate(r: Room, id: string, b: any) {
     c.late = c.late?.includes(peer.id)
       ? c.late.filter((v) => v !== peer.id)
       : [...(c.late || []), peer.id];
+    (c.lateUntil ??= {})[peer.id] = c.late.includes(peer.id)
+      ? Date.now() + num(120, 1).parse(b.minutes ?? 10) * 60000
+      : 0;
     log("추가 제출 권한 변경");
     return;
   }
@@ -578,6 +834,7 @@ export function mutate(r: Room, id: string, b: any) {
     );
     const item = idx.find((x) => hashNote(x) === b.ref);
     check(item);
+    delete item.batchId;
     item.report = clean(b.reason, 200) || "확인 요청";
     item.hidden = true;
     item.locked = true;
@@ -637,6 +894,7 @@ export function mutate(r: Room, id: string, b: any) {
       chosen = picks;
     }
     backup(c, r.keep);
+    c.qualifyingScores = scores;
     c.finalists = chosen;
     c.scratch = {};
     c.preliminary = c.reviews.map((x) => ({ ...x, roundLabel: "예선" }));
@@ -664,6 +922,20 @@ export function mutate(r: Room, id: string, b: any) {
   }
   if (t && a === "extraAward" && peer && [4, 6].includes(c.stage)) {
     (c.awardsExtra ??= {})[peer.id] = clean(b.value, 40);
+    return;
+  }
+  if (
+    t &&
+    a === "regrade" &&
+    c.finalists &&
+    c.stage >= 4 &&
+    !c.qualifyingScores
+  ) {
+    const ranks = grade(c);
+    check(!ranks.some((x) => x.missing), "심사 누락을 확인하세요.");
+    backup(c, r.keep);
+    c.ranks = ranks;
+    log("기존 예선 집계 정정 · 시상 내역 유지");
     return;
   }
   if (t && a === "next") {
@@ -709,7 +981,11 @@ export function mutate(r: Room, id: string, b: any) {
       c.end = Date.now() + c.remaining * 1000;
       c.start = "";
     }
-    if (c.stage === 1) opening(c, r);
+    if (c.stage === 1) {
+      opening(c, r);
+      c.late = [];
+      c.lateUntil = {};
+    }
     if (c.stage === 3) {
       const ranks = grade(c);
       check(
@@ -770,8 +1046,28 @@ export function mutate(r: Room, id: string, b: any) {
       ),
       "학생이 선택한 글감을 삭제할 수 없습니다.",
     );
+    if (c.stage === 1 && (c.minutes !== o.minutes || b.clockMode === "until")) {
+      const mode = z
+        .enum(["restart", "elapsed", "keep", "until"])
+        .parse(b.clockMode ?? "elapsed");
+      const used = Math.max(0, c.minutes * 60 - left(c));
+      if (mode !== "keep") {
+        const remaining =
+          mode === "until"
+            ? Math.ceil((Date.parse(b.until) - Date.now()) / 1000)
+            : Math.max(0, o.minutes * 60 - (mode === "elapsed" ? used : 0));
+        check(
+          Number.isFinite(remaining) && remaining >= 0 && remaining <= 86400,
+          "마감 시각을 24시간 이내로 지정하세요.",
+        );
+        c.remaining = remaining;
+        if (c.end || mode === "until") c.end = Date.now() + remaining * 1000;
+      }
+      o.start = "";
+    }
     Object.assign(c, o);
     if (!c.stage) c.remaining = c.minutes * 60;
+    else c.start = "";
     log("대회 설정 변경");
     return;
   }
@@ -802,7 +1098,9 @@ export function mutate(r: Room, id: string, b: any) {
           pen: "작가 " + (c.works.length + 1),
           picture: "",
           prompt: c.prompts[i % c.prompts.length],
-          submitted: true,
+          paper: true,
+          handoff: "준비",
+          submitted: false,
           approved: false,
         });
       });
@@ -837,6 +1135,7 @@ export function mutate(r: Room, id: string, b: any) {
       w.approved = !b.refuse;
       if (c.stage > 1 && w.approved) addLate(c, r, w, !!b.teacherOnly);
       w.submitted = !b.refuse;
+      if (b.refuse && w.paper) w.handoff = "작성 중";
     }
     return;
   }
@@ -912,7 +1211,7 @@ export function mutate(r: Room, id: string, b: any) {
       prompt,
       avatar: clean(b.avatar, 8),
       extraPrompt,
-      paper: !!b.paper,
+      paper: !!b.paper || c.mode === modes[2],
       photos: z
         .array(z.string().length(20))
         .max(4)
@@ -929,7 +1228,8 @@ export function mutate(r: Room, id: string, b: any) {
       title,
       body,
       picture,
-      submitted,
+      submitted: submitted && !!(body || picture),
+      handoff: submitted && !body && !picture ? "작성 중" : undefined,
       approved: false,
     };
     if (mine) Object.assign(mine, data);
@@ -946,6 +1246,55 @@ export function mutate(r: Room, id: string, b: any) {
   ) {
     (c.votes ??= {})[id] = work.id;
     return;
+  }
+  if (
+    work?.approved &&
+    ["annotate", "fix", "verifyFix", "removeFix"].includes(a)
+  ) {
+    check(c.stage >= 2);
+    const notes = (work.corrections ??= []);
+    if (t && a === "annotate") {
+      const start = num(18000).parse(b.start),
+        quote = clean(b.quote, 500),
+        note = clean(b.note, 400);
+      check(
+        notes.length < 40 &&
+          quote &&
+          note &&
+          work.body.slice(start, start + quote.length) === quote,
+        "원문에서 고칠 부분을 골라 주세요.",
+      );
+      notes.push({
+        key: uid(),
+        start,
+        quote,
+        note,
+        kind: z.enum(["맞춤법", "표현", "구성", "내용"]).parse(b.kind),
+      });
+      return;
+    }
+    const item = notes.find((v) => v.key === b.key);
+    check(item);
+    if (t && a === "removeFix") {
+      work.corrections = notes.filter((v) => v !== item);
+      return;
+    }
+    if (t && a === "verifyFix" && item.after) {
+      check(item.after === b.after);
+      item.checked = !item.checked;
+      return;
+    }
+    if (!t && mine === work && c.stage === 6 && a === "fix") {
+      const after = clean(b.after, 500);
+      check(
+        after && after !== item.quote && mine.revision?.includes(after),
+        "고쳐 쓴 글을 저장한 뒤 바꾼 문장을 골라 주세요.",
+      );
+      item.after = after;
+      item.checked = false;
+      return;
+    }
+    check(false);
   }
   if (t && a === "feedback" && work?.approved && c.stage === 6) {
     work.feedback = clean(b.text, 900);
@@ -982,6 +1331,7 @@ export function mutate(r: Room, id: string, b: any) {
         (t || c.tasks[id]?.includes(work.id)),
     );
 
+    // Later teacher feedback may also be attached to non-finalists. Their scores stay frozen.
     const readOnly = c.format === "감상 중심" && !t;
     const marks = readOnly ? [] : z.array(num(200)).parse(b.marks);
     const maxima = readOnly
@@ -1047,6 +1397,8 @@ export function mutate(r: Room, id: string, b: any) {
       (x) => x.work === b.work && x.by === b.by,
     );
     check(rev);
+    delete rev.batchId;
+    delete rev.wasLocked;
     if (b.resolve) {
       rev.report = "";
       rev.hidden = true;
@@ -1106,6 +1458,10 @@ export function mutate(r: Room, id: string, b: any) {
     return;
   }
   if (t && a === "extra" && work && c.stage === 3) {
+    check(
+      !c.finalists || c.finalists.includes(work.id),
+      "예선 점수는 확정되었어요.",
+    );
     c.extras[work.id] = num(c.bonus).parse(b.value);
     log("가산점 변경");
     return;
@@ -1126,10 +1482,62 @@ export function mutate(r: Room, id: string, b: any) {
     if (value && value !== mine.revision) {
       mine.versions = [...(mine.versions || []), value].slice(-5);
       mine.revision = value;
+      delete mine.finalStamp;
+      delete mine.finalAt;
+      if (r.exhibits) delete r.exhibits[mine.id];
+      for (const item of mine.corrections || [])
+        if (item.after && !value.includes(item.after)) {
+          delete item.after;
+          delete item.checked;
+        }
     }
     return;
   }
   check(false, "이 단계에서는 사용할 수 없습니다.");
+}
+export function showcase(r: Room, id: string, token = "") {
+  if (r.archived) return [];
+  return r.contests.flatMap((c) =>
+    c.stage < 5
+      ? []
+      : c.works.flatMap((w) => {
+          const entry = r.exhibits?.[w.id],
+            who = r.roster.find((s) => s.id === w.author);
+          if (
+            !entry ||
+            !who?.consent ||
+            !w.approved ||
+            !w.finalStamp ||
+            entry.stamp !== w.finalStamp ||
+            proof(c, w, who) !== entry.stamp
+          )
+            return [];
+          const content = {
+            title: w.title,
+            pen: w.pen,
+            body: w.revision || w.body,
+          };
+          if (token)
+            return entry.token === token && (entry.until || 0) > Date.now()
+              ? [content]
+              : [];
+          return [
+            {
+              ...content,
+              work: w.id,
+              cid: c.id,
+              kind: c.kind,
+              label: entry.label,
+              term: entry.term,
+              cheers: entry.cheers.length,
+              liked: entry.cheers.includes(id),
+              line: entry.lines[id],
+              mine: id === w.author,
+              lines: Object.values(entry.lines).filter(Boolean),
+            },
+          ];
+        }),
+  );
 }
 export function view(r: Room, id: string, focus = "") {
   const summary = (c: Contest, person?: string) => ({
@@ -1192,6 +1600,17 @@ export function view(r: Room, id: string, focus = "") {
                   )
                 : [],
               ...c,
+              works: c.works.map((w) => ({
+                ...w,
+                proof:
+                  c.stage >= 5
+                    ? proof(
+                        c,
+                        w,
+                        r.roster.find((s) => s.id === w.author),
+                      )
+                    : undefined,
+              })),
               scratch: Object.fromEntries(
                 Object.entries(scratch || {}).filter(([k]) =>
                   k.startsWith("teacher/"),
@@ -1212,8 +1631,7 @@ export function view(r: Room, id: string, focus = "") {
       {
         id,
         name: s.name,
-        help: s.help,
-        message: s.message,
+        logoutAt: s.logoutAt,
         bio: s.bio,
         goalText: s.goalText,
         consent: s.consent,
@@ -1238,10 +1656,13 @@ export function view(r: Room, id: string, focus = "") {
               k.startsWith(id + "/"),
             ),
           ),
+          bulletin: c.bulletin,
+          signals: { [id]: c.signals?.[id] || {} },
           suspended: c.suspended,
           finalists: c.finalists ? [] : undefined,
           created: c.created,
-          late: c.late?.includes(id) ? [id] : [],
+          late: lateOpen(c, id) ? [id] : [],
+          lateUntil: { [id]: c.lateUntil?.[id] || 0 },
           extraTime: { [id]: c.extraTime?.[id] || 0 },
           classTotal: c.reviews.filter((x) => x.by !== "teacher" && !x.invalid)
             .length,
@@ -1263,7 +1684,13 @@ export function view(r: Room, id: string, focus = "") {
           tasks: { [id]: tasks },
           works: c.works.flatMap((w): any[] =>
             w === mine
-              ? [w]
+              ? [
+                  {
+                    ...w,
+                    corrections: show ? w.corrections : undefined,
+                    finalStamp: undefined,
+                  },
+                ]
               : w.approved &&
                   ((c.stage >= 2 &&
                     (tasks.includes(w.id) || w.id === c.featured)) ||

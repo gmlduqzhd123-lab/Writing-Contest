@@ -5,9 +5,13 @@ export type Student = {
   pin: string;
   absent: boolean;
   session?: string;
+  logoutAt?: number;
+  saving?: boolean;
   seen?: number;
   device?: string;
   help?: string;
+  helpAt?: number;
+  readAt?: number;
   message?: string;
   observed?: string;
   observations?: { at: number; text: string; term: string }[];
@@ -32,6 +36,19 @@ export type Work = {
   extraPrompt?: string;
   paper?: boolean;
   handoff?: string;
+  corrections?: {
+    key: string;
+    start: number;
+    quote: string;
+    kind: string;
+    note: string;
+    after?: string;
+    checked?: boolean;
+  }[];
+  proof?: string;
+  finalStamp?: string;
+  finalAt?: number;
+  batchId?: string;
   totals?: { chars: number; lines: number; reviews: number; revised?: boolean };
   teacherOnly?: boolean;
   feedback?: string;
@@ -51,6 +68,8 @@ export type Review = {
   flag: string;
   request?: string;
   roundLabel?: string;
+  batchId?: string;
+  wasLocked?: boolean;
   hidden: boolean;
   invalid: boolean;
   points: number;
@@ -126,6 +145,20 @@ export type Contest = Options & {
   closed?: boolean;
   suspended?: boolean;
   late?: string[];
+  lateUntil?: Record<string, number>;
+  bulletin?: string;
+  signals?: Record<
+    string,
+    {
+      help?: string;
+      helpAt?: number;
+      message?: string;
+      readAt?: number;
+      noticeRead?: number;
+    }
+  >;
+  messages?: { at: number; kind: string; text: string; sid?: string }[];
+  qualifyingScores?: Score[];
   extraTime?: Record<string, number>;
   suspendedAt?: number;
   round?: number;
@@ -136,6 +169,7 @@ export type Contest = Options & {
   featured?: string;
   lesson?: string;
   stored?: boolean;
+  batch?: { id: string; count: number; stage: number; at: number };
   awardsExtra?: Record<string, string>;
 };
 export type Room = {
@@ -150,11 +184,25 @@ export type Room = {
   expires: string;
   templates: Options[];
   favorites: string[];
+  exhibits?: Record<
+    string,
+    {
+      stamp: string;
+      label: string;
+      term: string;
+      cheers: string[];
+      lines: Record<string, string>;
+      token?: string;
+      until?: number;
+    }
+  >;
   uploads?: string[];
   notice?: string;
   period?: string;
   phrases?: string[];
   keep?: number;
+  mediaBytes?: Record<string, number>;
+  autoAt?: number;
   uploadTimes?: Record<string, number>;
 };
 export type Score = {
@@ -278,10 +326,21 @@ export function timeLeft(c: Contest, id: string) {
       : c.remaining) + (c.extraTime?.[id] || 0),
   );
 }
+export function lateOpen(c: Contest, id: string, now = Date.now()) {
+  return (
+    !!c.late?.includes(id) &&
+    [1, 2, 3].includes(c.stage) &&
+    !c.finalists &&
+    (!c.lateUntil?.[id] || c.lateUntil[id] > now)
+  );
+}
+export function writingOpen(c: Contest, id: string) {
+  return !c.stored && (c.stage === 1 || lateOpen(c, id));
+}
 export function limits(c: Contest, w: Partial<Work>, id: string) {
   const issues: string[] = [];
-  if (!c.end && !c.late?.includes(id)) issues.push("타이머 정지 중");
-  else if (!timeLeft(c, id) && !c.late?.includes(id)) issues.push("시간 종료");
+  if (!c.end && !lateOpen(c, id)) issues.push("타이머 정지 중");
+  else if (!timeLeft(c, id) && !lateOpen(c, id)) issues.push("시간 종료");
   if (!w.paper && c.mode !== modes[2] && !(w.picture && !w.body)) {
     const m = units(w.body || "");
     if (m.chars < c.words) issues.push(c.words - m.chars + "자 부족");
@@ -304,6 +363,8 @@ export function grade(c: Contest): Score[] {
     .map((w) => {
       const prior =
         c.finalists && !c.finalists.includes(w.id) ? c.preliminary : undefined;
+      const frozen = prior && c.qualifyingScores?.find((s) => s.work === w.id);
+      if (frozen) return { ...frozen };
       const weight = w.teacherOnly
         ? 0
         : prior
@@ -317,27 +378,18 @@ export function grade(c: Contest): Score[] {
           )
         : c.tasks;
       const expected = Object.keys(tasks).filter(
-        (id) => id !== w.author && tasks[id].includes(w.id),
+        (id) => id !== "teacher" && id !== w.author && tasks[id].includes(w.id),
       );
-      const valid = (
-        prior
-          ? [
-              ...prior,
-              ...c.reviews.filter(
-                (x) =>
-                  x.by === "teacher" &&
-                  !prior.some((p) => p.work === x.work && p.by === "teacher"),
-              ),
-            ]
-          : c.reviews
-      ).filter((r) => r.work === w.id && !r.invalid);
+      const valid = (prior || c.reviews).filter(
+        (r) => r.work === w.id && !r.invalid,
+      );
       const peers = valid.filter((r) => expected.includes(r.by));
       const master = valid.find((r) => r.by === "teacher");
       const pts = sum(peers.map((r) => r.points)),
         peer =
           (pts / Math.max(peers.length, 1) / Math.max(1, maximum(c))) * 100;
       const teacher = ((master?.points || 0) / maximum(c, true)) * 100;
-      const original = c.method === "원본 합산" && !w.teacherOnly;
+      const original = !prior && c.method === "원본 합산" && !w.teacherOnly;
       const possible = original
         ? expected.length * maximum(c) + (weight === 100 ? 0 : 200)
         : 100;
@@ -345,7 +397,7 @@ export function grade(c: Contest): Score[] {
         (original
           ? pts + (weight === 100 ? 0 : master?.points || 0)
           : (peer * weight) / 100 + (teacher * (100 - weight)) / 100) +
-        (c.extras[w.id] || 0);
+        (prior ? 0 : c.extras[w.id] || 0);
       return {
         work: w.id,
         peer: round(peer),

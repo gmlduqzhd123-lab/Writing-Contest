@@ -129,6 +129,13 @@ try {
   await t.locator("canvas").waitFor({ state: "hidden" });
   await step(t, "촬영본 등록", "scan");
   await step(t, "종이 작품 일괄 등록", "paper");
+  const sheets = (await req(t, "read")).room.contests[0].works.filter(
+    (w) => w.paper && !w.submitted,
+  );
+  assert.equal(sheets.length, 2);
+  for (const paper of sheets)
+    await req(t, "paperState", { work: paper.id, value: "회수" });
+  await step(t, "새로고침", "read");
   await click(t, "400자 원고지");
   await t.locator("#output img").first().waitFor();
   assert.equal(await t.locator("#output section").count(), 3);
@@ -148,7 +155,7 @@ try {
     .getByRole("button", { name: "돌려주기" })
     .nth(v.works.indexOf(back))
     .click();
-  await t.getByText("작성 중", { exact: true }).first().waitFor();
+  await t.locator("span.tag").filter({ hasText: "작성 중" }).first().waitFor();
   await step(t, "상호 심사 시작", "next");
   await step(s, "대회 새로고침", "read");
   await s.locator(".coach summary").first().click();

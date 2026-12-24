@@ -8,7 +8,15 @@ import {
 import { promisify } from "node:util";
 import { readFile, mkdir, rename, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { divide, combine, diffParts, applyParts, type Parts } from "./parts";
+import {
+  lessonParts,
+  lessonPatch,
+  divide,
+  combine,
+  diffParts,
+  applyParts,
+  type Parts,
+} from "./parts";
 const secret = process.env.WF_SECRET?.trim();
 const local = process.env.WF_LOCAL === "1" && !process.env.VERCEL;
 export function hash(v: string) {
@@ -83,25 +91,45 @@ async function rpc(k: string, op = "read", rev = 0, payload: any = null) {
         );
       } else
         await writeFile(tmp, JSON.stringify({ rev: rev + 1, value: payload }));
-      await rename(tmp, f);
+      // Windows readers briefly hold the old file. Never remove a live file before a successful replace.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(tmp, f);
+          break;
+        } catch (error: any) {
+          if (
+            attempt >= 12 ||
+            !["EPERM", "EACCES", "EBUSY"].includes(error.code)
+          ) {
+            await rm(tmp, { force: true }).catch(() => {});
+            throw error;
+          }
+          await new Promise((ok) =>
+            setTimeout(ok, 10 * (attempt + 1) + Math.random() * 10),
+          );
+        }
+      }
     }
     return { ok: true };
   }
   if (!secret) throw Error("서버 연결 설정을 확인해 주세요.");
-  const res = await fetch(
-    process.env.WF_URL!.trim() + "/rest/v1/rpc/wf_store",
-    {
-      method: "POST",
-      headers: {
-        apikey: process.env.WF_PUBLISH!.trim(),
-        "x-wf-key": secret,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ k, op, rev, payload }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(15000),
+  const media = k.startsWith("image_") && !!process.env.WF_MEDIA_URL;
+  const endpoint = media ? process.env.WF_MEDIA_URL : process.env.WF_URL;
+  const publish = media ? process.env.WF_MEDIA_PUBLISH : process.env.WF_PUBLISH;
+  const access = media ? process.env.WF_MEDIA_SECRET : secret;
+  if (!endpoint || !publish || !access)
+    throw Error("저장소 연결 설정이 필요합니다.");
+  const res = await fetch(endpoint.trim() + "/rest/v1/rpc/wf_store", {
+    method: "POST",
+    headers: {
+      apikey: publish.trim(),
+      "x-wf-key": access.trim(),
+      "Content-Type": "application/json",
     },
-  );
+    body: JSON.stringify({ k, op, rev, payload }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(15000),
+  });
   if (!res.ok) throw Error("저장소 응답 오류 " + res.status);
   return await res.json();
 }
@@ -112,7 +140,7 @@ function remember(k, rev, parts) {
   if (cache.size >= 12) cache.delete(cache.keys().next().value!);
   cache.set(k, { rev, parts });
 }
-export async function snapshot(k: string) {
+export async function snapshot(k: string, readOnly = false, cid = "") {
   if (!k.startsWith("class_")) return rpc(k);
   const old = cache.get(k);
   const row = await rpc(k, "parts", old?.rev || 0);
@@ -122,7 +150,14 @@ export async function snapshot(k: string) {
   }
   const parts = applyParts(row.full ? {} : old?.parts || {}, row.patch);
   remember(k, row.rev, parts);
-  return { rev: row.rev, parts, value: structuredClone(combine(parts)) };
+  const subset = cid ? lessonParts(parts, cid) : undefined;
+  const room = combine(subset || parts);
+  return {
+    rev: row.rev,
+    parts,
+    subset,
+    value: readOnly ? room : structuredClone(room),
+  };
 }
 export async function get(k: string) {
   return (await snapshot(k)).value;
@@ -136,14 +171,20 @@ export function revision(k: string) {
   heads.set(k, { at: Date.now(), req });
   return req;
 }
-export function change<T>(k: string, fn: (v: any) => T) {
+export function change<T>(k: string, fn: (v: any) => T, cid = "") {
   const go = async () => {
     for (let i = 0; i < 35; i++) {
-      const { rev, value, parts } = await snapshot(k);
+      const { rev, value, parts, subset } = await snapshot(k, false, cid);
       const next = fn(value);
-      const now = parts && next != null ? divide(next) : undefined;
-      const patch = now ? diffParts(parts, now) : next;
-      if (now && Object.keys(patch as Parts).length === 0) return next;
+      const delta = subset ? lessonPatch(subset, next, cid) : undefined;
+      const now = delta
+        ? applyParts(parts, delta)
+        : parts && next != null
+          ? divide(next)
+          : undefined;
+      const patch = delta ?? (now ? diffParts(parts, now) : next);
+      const result = delta ? (combine(now!) as T) : next;
+      if (now && Object.keys(patch as Parts).length === 0) return result;
       if (
         (
           await rpc(
@@ -157,7 +198,7 @@ export function change<T>(k: string, fn: (v: any) => T) {
         if (now) remember(k, rev + 1, now);
         else cache.delete(k);
         heads.delete(k);
-        return next;
+        return result;
       }
       await new Promise((r) =>
         setTimeout(r, Math.random() * Math.min(500, 30 * (1 + i))),
@@ -172,4 +213,11 @@ export function change<T>(k: string, fn: (v: any) => T) {
   };
   task.then(clear, clear);
   return task as Promise<T>;
+}
+
+export function recoveryKey(code: string, who: string) {
+  if (!secret) throw Error("서버 설정을 확인하세요.");
+  return createHmac("sha256", secret)
+    .update("wf-draft-v1/" + code + "/" + who)
+    .digest("base64");
 }

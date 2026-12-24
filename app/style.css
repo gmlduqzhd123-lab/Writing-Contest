@@ -1311,3 +1311,109 @@ header button.ysBtn:hover {
     margin-left: 4px;
   }
 }
+
+.proofread {
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+dialog.panel {
+  max-width: min(92vw, 420px);
+  max-height: 90dvh;
+  margin: auto;
+  color: inherit;
+}
+dialog::backdrop {
+  background: #13274499;
+}
+dialog .qr {
+  margin: auto;
+  max-width: 65vw;
+}
+.teaching {
+  position: fixed;
+  inset: 0;
+  background: #f6f8fc;
+  z-index: 80;
+  padding: 0 clamp(10px, 2vw, 32px) 20px;
+  overflow: auto;
+  align-content: start;
+}
+.teaching .controls {
+  position: sticky;
+  top: 0;
+  background: #f6f8fc;
+  padding: 10px 0;
+  z-index: 1;
+}
+.desks {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+.desks button {
+  display: grid;
+  gap: 1px;
+  justify-items: center;
+  min-width: 0;
+  padding: 8px 3px;
+  min-height: 58px;
+}
+.desks b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desks .sent {
+  background: #dcf6ec;
+  color: #0d5447;
+}
+.desks .helping {
+  background: #fff0c2;
+  color: #843a06;
+  border: 2px solid #d88409;
+}
+@media (max-width: 730px) {
+  .desks {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .teaching .controls button {
+    font-size: 13px;
+    padding: 6px;
+  }
+}
+
+.banner button:not(.gold):not(.primary):not(.dark) {
+  color: var(--ink);
+}
+.studio + .hint {
+  margin-top: 16px;
+}
+.studio .row {
+  gap: 8px;
+}
+@media (max-width: 560px) {
+  .studio > svg {
+    display: none;
+  }
+  .studio .row button {
+    font-size: 14px;
+  }
+  .studio {
+    padding: 20px;
+  }
+}
+dialog.panel img.qr {
+  width: 200px;
+}
+.editNotes[open],
+.proofread[open] {
+  display: grid;
+  gap: 10px;
+}
+.editNotes article,
+.proofread article {
+  padding: 8px 12px;
+  background: #f6f7fe;
+  border-radius: 9px;
+}

@@ -94,3 +94,22 @@ export function applyParts(prev: Parts, patch: Parts) {
     else next[key] = value;
   return next;
 }
+
+// Project one lesson and the roster, retaining the original room index on commit.
+export function lessonParts(parts: Parts, cid: string) {
+  if (!parts.room?.contests?.includes(cid)) return;
+  const subset: Parts = { room: { ...parts.room, contests: [cid] } };
+  for (const key of Object.keys(parts)) {
+    if (key.startsWith("s:") || key.startsWith(cid + ":"))
+      subset[key] = parts[key];
+  }
+  return subset;
+}
+export function lessonPatch(before: Parts, room: any, cid: string) {
+  if (room.contests.length !== 1 || room.contests[0].id !== cid)
+    throw Error("대회 범위를 다시 확인해 주세요.");
+  const normalized = divide(combine(before));
+  const patch = diffParts(normalized, divide(room));
+  if ("room" in patch) throw Error("학급 설정은 별도로 변경하세요.");
+  return patch;
+}

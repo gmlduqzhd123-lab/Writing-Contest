@@ -233,6 +233,11 @@ try {
   await click(t, "새로고침");
   await t.waitForTimeout(700);
   await click(t, "작품집 만들기");
+  for (const row of await t.locator(".proofread").all()) {
+    await row.locator("summary").first().click();
+    await row.getByRole("button", { name: "검수 확인" }).click();
+    await row.getByText("검수 취소").waitFor();
+  }
   await save("작품집 HWPX", "book.hwpx");
   await click(t, "작품집 PDF · 인쇄");
   await visible(t, "인쇄 · PDF 저장");
