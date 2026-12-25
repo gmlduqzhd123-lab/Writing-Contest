@@ -377,6 +377,8 @@ test("consent, reports, class messages and joint revisions respect publication",
   expect(read().note).toBe("첫 장면");
   run(sid, "report", { ref: read().ref, reason: "확인 부탁" });
   expect(read()).toBeUndefined();
+  expect(() => teacher("storeContest")).toThrow(/신고/);
+  teacher("moderate", { by: other, work, resolve: true });
   teacher("storeContest");
   expect(view(r, sid).contests[0].summaryOnly).toBe(true);
   expect(view(r, sid).contests[0].works[0].body).toBe("");

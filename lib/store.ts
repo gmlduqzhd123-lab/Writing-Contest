@@ -114,9 +114,27 @@ async function rpc(k: string, op = "read", rev = 0, payload: any = null) {
   }
   if (!secret) throw Error("서버 연결 설정을 확인해 주세요.");
   const media = k.startsWith("image_") && !!process.env.WF_MEDIA_URL;
-  const endpoint = media ? process.env.WF_MEDIA_URL : process.env.WF_URL;
-  const publish = media ? process.env.WF_MEDIA_PUBLISH : process.env.WF_PUBLISH;
-  const access = media ? process.env.WF_MEDIA_SECRET : secret;
+  // Keep existing login sessions and local drafts valid when moving data.
+  const dedicated = !!(
+    process.env.WF_DATA_URL ||
+    process.env.WF_DATA_PUBLISH ||
+    process.env.WF_DATA_SECRET
+  );
+  const endpoint = media
+    ? process.env.WF_MEDIA_URL
+    : dedicated
+      ? process.env.WF_DATA_URL
+      : process.env.WF_URL;
+  const publish = media
+    ? process.env.WF_MEDIA_PUBLISH
+    : dedicated
+      ? process.env.WF_DATA_PUBLISH
+      : process.env.WF_PUBLISH;
+  const access = media
+    ? process.env.WF_MEDIA_SECRET
+    : dedicated
+      ? process.env.WF_DATA_SECRET
+      : secret;
   if (!endpoint || !publish || !access)
     throw Error("저장소 연결 설정이 필요합니다.");
   const res = await fetch(endpoint.trim() + "/rest/v1/rpc/wf_store", {

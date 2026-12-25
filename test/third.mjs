@@ -248,7 +248,8 @@ try {
       moved.roster[0].id !== a.id,
   );
   if (health.local) {
-    const copy = (await req(t, "autoRestore")).room;
+    const { preview } = await req(t, "previewRestore", { slot: "daily" });
+    const copy = (await req(t, "autoRestore", { stamp: preview.stamp })).room;
     assert.equal(copy.contests[0].stage, 0);
   }
   assert.deepEqual(errors, []);

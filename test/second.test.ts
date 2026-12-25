@@ -253,7 +253,12 @@ test("unsafe or rewritten opinions cannot slip into bulk approval", () => {
   ).toThrow();
   t("moderate", { ...item, rewrite: "예시를 더해 주세요." });
   expect(() => t("publishBatch", { refs: [[v.by, v.work]] })).toThrow();
-  review(v.by, v.work, 9);
+  expect(() => review(v.by, v.work, 9)).toThrow(/같은 의견/);
+  s(v.by, "review", {
+    work: v.work,
+    note: "마지막 장면의 소리를 표현한 점이 좋아요",
+    marks: Array(5).fill(9),
+  });
   const again = c.reviews.find((x) => x.work === v.work && x.by === v.by);
   expect(again?.invalid).toBe(false);
   expect(again?.approved).toBe(false);

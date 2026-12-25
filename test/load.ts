@@ -42,9 +42,7 @@ for (const n of [100, 300, 500]) {
     const delays: number[] = [];
     const clients = classes.flatMap(({ room, code, cid }) =>
       room.roster.map((s, i) => async () => {
-        const api = actor(
-            "192.0.2." + (n / 5 + classes.findIndex((r) => r.code === code)),
-          ),
+        const api = actor("192.0.2.100"),
           start = Date.now();
         const args = { code, cid };
         await api("join", { code, pin: s.pin });

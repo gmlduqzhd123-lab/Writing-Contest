@@ -85,7 +85,7 @@ try {
         r.url().endsWith("/api") &&
         r.request().postData()?.includes('"consent"'),
     );
-    await item.getByRole("checkbox").click();
+    await item.getByRole("checkbox", { name: "작품집 수록 동의 확인" }).click();
     assert((await resp).ok());
     await item.locator("input:checked").waitFor();
   }
@@ -96,8 +96,14 @@ try {
   await t.request.post(base + "/api", {
     data: { action: "newStudent", code, name: "백업확인" },
   });
+  const { preview } = await (
+    await t.request.post(base + "/api", {
+      data: { action: "previewRestore", slot: "manual", code },
+    })
+  ).json();
+  assert.deepEqual(preview.before.slice(0, 1), [3]);
   const restored = await t.request.post(base + "/api", {
-    data: { action: "restore", code },
+    data: { action: "restore", code, stamp: preview.stamp },
   });
   assert.equal((await restored.json()).room.roster.length, 2);
   await click(t, "← 학급으로");
@@ -241,6 +247,11 @@ try {
   await save("작품집 HWPX", "book.hwpx");
   await click(t, "작품집 PDF · 인쇄");
   await visible(t, "인쇄 · PDF 저장");
+  await t
+    .locator("#output")
+    .getByText("판권지", { exact: true })
+    .first()
+    .waitFor();
   await t.pdf({ path: ".local/" + pre + "book.pdf", preferCSSPageSize: true });
   await click(t, "닫기");
   await click(t, "← 학급으로");

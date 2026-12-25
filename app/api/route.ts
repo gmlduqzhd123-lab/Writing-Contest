@@ -27,6 +27,38 @@ import { lateOpen } from "../../lib/model";
 import type { Room } from "../../lib/model";
 import { z } from "zod";
 import sharp from "sharp";
+import {
+  locationFor,
+  slots,
+  periodic,
+  point,
+  forget,
+  aggregate,
+  signature,
+  entries,
+  restoreOne,
+  restoreAll,
+  receipt,
+  photos,
+} from "../../lib/recovery";
+const pendingStats = new Map<
+  string,
+  { ms: number; failed: boolean; write: boolean; at: number }[]
+>();
+async function flushMetrics(key: string, room: Room, force = false) {
+  const list = pendingStats.get(key);
+  if (!list || (!force && list.length < 32)) return;
+  pendingStats.delete(key);
+  try {
+    await aggregate(room, list);
+  } catch {
+    pendingStats.set(
+      key,
+      [...list, ...(pendingStats.get(key) || [])].slice(-250),
+    );
+  }
+}
+
 function launch(r: Room) {
   for (const c of r.contests)
     if (
@@ -162,6 +194,12 @@ export async function POST(req: NextRequest) {
       const list = samples.get(scope) || [];
       if (samples.size >= 80 && !samples.has(scope))
         samples.delete(samples.keys().next().value!);
+      if (pendingStats.size >= 256 && !pendingStats.has(scope))
+        pendingStats.delete(pendingStats.keys().next().value!);
+      pendingStats.set(scope, [
+        ...(pendingStats.get(scope) || []).slice(-249),
+        { ms: Date.now() - start, failed: status >= 400, write, at: start },
+      ]);
       samples.set(scope, [
         ...list.slice(-99),
         {
@@ -184,10 +222,23 @@ export async function POST(req: NextRequest) {
     const b = await req.json(),
       a = b.action;
     const s = verify(req.cookies.get(cookie)?.value || "");
-    if (a === "logout")
-      return b.actor && s && b.actor !== (s.teacher ? "teacher" : s.id)
-        ? reply({})
-        : reply({}, 200, null);
+    if (a === "logout") {
+      if (b.actor && s && b.actor !== (s.teacher ? "teacher" : s.id))
+        return reply({});
+      if (s?.room && s.id && s.device)
+        await change(keyOf(s.room), (v: Room) => {
+          const st = v?.roster.find(
+            (x) => x.id === s.id && x.session === s.device,
+          );
+          check(st);
+          st.leftAt = Date.now();
+          st.seen = 0;
+          st.saving = false;
+          st.session = uid();
+          return v;
+        }).catch(() => undefined);
+      return reply({}, 200, null);
+    }
     if (a === "eraseAccount" && s?.teacher) {
       await change("account_" + s.teacher, (v) => {
         check(v && !v.rooms.length, "모든 학급을 먼저 삭제하세요.");
@@ -213,7 +264,22 @@ export async function POST(req: NextRequest) {
     }
     if (a === "session" && !s) return reply({});
     if (["login", "signup", "join", "demo", "google"].includes(a)) {
-      const key = (req.headers.get("x-real-ip") || "local") + a;
+      const ip = req.headers.get("x-real-ip") || "local";
+      const key =
+        ip + a + (a === "join" ? ":" + clean(b.code, 6).toUpperCase() : "");
+      if (limits.size > 4096)
+        for (const [k, x] of limits) if (x.until < Date.now()) limits.delete(k);
+      check(
+        limits.size < 8192 || limits.has(key),
+        "잠시 후 다시 시도해 주세요.",
+      );
+      if (a === "join") {
+        const failures = limits.get("bad:" + ip);
+        check(
+          !failures || failures.until < Date.now() || failures.count < 100,
+          "입장번호를 확인하고 잠시 후 다시 시도해 주세요.",
+        );
+      }
       let item = limits.get(key);
       if (!item || item.until < Date.now()) {
         item = { count: 0, until: Date.now() + 60000 };
@@ -229,6 +295,16 @@ export async function POST(req: NextRequest) {
       check(/^[A-Z0-9]{6}$/.test(code), "참가 코드 6자리를 확인하세요.");
       const r: Room = await get("class_" + code);
       const st = r?.roster.find((x) => x.pin === clean(b.pin, 8));
+      if (!st) {
+        const k = "bad:" + (req.headers.get("x-real-ip") || "local"),
+          old = limits.get(k);
+        limits.set(
+          k,
+          old && old.until > Date.now()
+            ? { ...old, count: old.count + 1 }
+            : { count: 1, until: Date.now() + 60000 },
+        );
+      }
       check(st, "참가 코드와 개인 입장번호를 확인하세요.");
       const device = uid();
       const token = { room: r.code, id: st.id, proof: hash(st.pin), device };
@@ -240,6 +316,7 @@ export async function POST(req: NextRequest) {
         );
         pupil.session = device;
         delete pupil.logoutAt;
+        delete pupil.leftAt;
         pupil.saving = false;
         pupil.device = /iPad|iPhone|Mobile|Android/.test(
           req.headers.get("user-agent") || "",
@@ -353,7 +430,12 @@ export async function POST(req: NextRequest) {
       allow(room, s);
       const ms = samples.get(key) || [],
         times = ms.map((x) => x.ms).sort((a, b) => a - b);
-      const auto = await get(autoKey(room));
+      await flushMetrics(key, room, true);
+      const [auto, period, rescue, history] = await Promise.all([
+        get(autoKey(room)),
+        ...slots.map((k) => get(locationFor(room, k))),
+      ]);
+
       return reply({
         stats: {
           size: Buffer.byteLength(JSON.stringify(room)),
@@ -364,6 +446,13 @@ export async function POST(req: NextRequest) {
           unknown: (room.uploads || []).filter((k) => !room.mediaBytes?.[k])
             .length,
           auto: auto?.autoAt,
+          period: period?.savedOn,
+          rescue: rescue?.savedOn,
+          history,
+          receipts: room.contests.reduce(
+            (n, c) => n + Object.keys(c.receipts || {}).length,
+            0,
+          ),
           calls: ms.length,
           writes: ms.filter((x) => x.write).length,
           errors: ms.filter((x) => x.failed).length,
@@ -375,44 +464,110 @@ export async function POST(req: NextRequest) {
         },
       });
     }
+    if (a === "sources" && !teacher) {
+      const room: Room = await get(key);
+      allow(room, s);
+      const dest = room.contests.find((x) => x.id === b.cid);
+      check(dest?.seriesId && dest.stage === 1 && !dest.stored);
+      return reply({
+        sources: room.contests
+          .filter(
+            (x) => x.seriesId === dest.seriesId && x.lessonNo! < dest.lessonNo!,
+          )
+          .flatMap((x) =>
+            x.works
+              .filter(
+                (w) =>
+                  w.author === id && w.approved && !!(w.revision || w.body),
+              )
+              .map((w) => ({
+                title: x.name + " · " + w.title,
+                text: w.revision || w.body,
+              })),
+          ),
+      });
+    }
     if (a === "museum") {
       const room = await get(key);
       allow(room, s);
       return reply({ items: showcase(room, id) });
     }
-    if (teacher && ["backup", "restore", "autoRestore"].includes(a)) {
-      const room: Room = await get(key);
-      allow(room, s);
-      const copy = a === "autoRestore" ? autoKey(room) : backupKey(room);
-      if (a === "backup") {
-        await change(copy, () => room);
-        return reply({ room: view(room, "teacher") });
+    if (
+      teacher &&
+      [
+        "backup",
+        "restore",
+        "autoRestore",
+        "previewRestore",
+        "recover",
+        "savePoint",
+      ].includes(a)
+    ) {
+      const current: Room = await get(key);
+      allow(current, s);
+      if (a === "savePoint") {
+        await periodic(current, key, true);
+        return reply({ saved: true });
       }
-      const snap = await get(copy);
-      allow(snap, s);
-      const restored = await change(key, (v) => {
+      if (a === "backup") {
+        await change(backupKey(current), () => point(current));
+        return reply({ room: view(current, "teacher") });
+      }
+      const slot =
+        a === "autoRestore"
+          ? "daily"
+          : a === "restore"
+            ? "manual"
+            : z
+                .enum(["manual", "daily", "period", "rescue", "receipt"])
+                .parse(b.slot);
+      const src =
+        slot === "receipt"
+          ? current
+          : await get(
+              slot === "manual"
+                ? backupKey(current)
+                : locationFor(current, slot),
+            );
+      check(
+        src && src.code === code && src.owner === teacher,
+        "아직 이 복원 지점이 없습니다.",
+      );
+      const baseline = signature(current),
+        stamp = hash(baseline + slot + signature(src));
+      if (a === "previewRestore")
+        return reply({
+          preview: {
+            slot,
+            stamp,
+            at: src.savedOn || (slot === "daily" ? src.autoAt : 0),
+            rows: entries(src, current, slot === "receipt"),
+            before: [
+              current.roster.length,
+              current.contests.length,
+              current.contests.reduce((n, c) => n + c.works.length, 0),
+              current.contests.reduce((n, c) => n + c.reviews.length, 0),
+            ],
+            after: [
+              src.roster.length,
+              src.contests.length,
+              src.contests.reduce((n, c) => n + c.works.length, 0),
+              src.contests.reduce((n, c) => n + c.reviews.length, 0),
+            ],
+          },
+        });
+      check(b.stamp === stamp, "자료가 변경됐습니다. 다시 미리보기 해 주세요.");
+      const args = { ...b, slot };
+      check(b.work || slot !== "receipt");
+      if (b.work) restoreOne(structuredClone(current), src, args);
+      await change(locationFor(current, "rescue"), () => point(current));
+      const restored = await change(key, (v: Room) => {
         allow(v, s);
-        return {
-          ...snap,
-          exhibits: {},
-          archived: v.archived,
-          expires: v.expires,
-          mediaBytes: v.mediaBytes,
-          uploadTimes: v.uploadTimes,
-          roster: snap.roster.map((st) => {
-            const active = v.roster.find((x) => x.id === st.id);
-            return {
-              ...st,
-              pin: active?.pin || st.pin,
-              session: uid(),
-              seen: 0,
-              consent: active?.consent === true,
-            };
-          }),
-          uploads: Array.from(
-            new Set([...(snap.uploads || []), ...(v.uploads || [])]),
-          ),
-        };
+        check(
+          signature(v) === baseline,
+          "학급에 새 기록이 있습니다. 다시 확인해 주세요.",
+        );
+        return b.work ? restoreOne(v, src, args) : restoreAll(v, src);
       });
       return reply({ room: view(restored, "teacher") });
     }
@@ -422,16 +577,21 @@ export async function POST(req: NextRequest) {
       const used = (room?: Room) => {
         const ids = new Set<string>();
         const visit = (c: Room["contests"][number]) => {
-          for (const w of c.works)
-            for (const k of [w.picture, ...(w.photos || [])]) if (k) ids.add(k);
+          for (const w of [...c.works, ...Object.values(c.receipts || {})])
+            for (const k of photos(w)) if (k) ids.add(k);
           if (c.checkpoint) visit(c.checkpoint);
           c.earlier?.forEach(visit);
         };
         room?.contests.forEach(visit);
+        for (const x of Object.values(room?.exhibits || {}))
+          x.art?.forEach((k) => ids.add(k));
         return ids;
       };
       const backup = used(await get(backupKey(source)));
       for (const k of used(await get(autoKey(source)))) backup.add(k);
+      for (const slot of ["period", "rescue"])
+        for (const k of used(await get(locationFor(source, slot))))
+          backup.add(k);
       const reserved = await change(key, (v: Room) => {
         allow(v, s);
         const keep = used(v);
@@ -475,6 +635,14 @@ export async function POST(req: NextRequest) {
           return null;
         });
       if (await get(autoKey(room))) await change(autoKey(room), () => null);
+      forget(key);
+      pendingStats.delete(key);
+      await Promise.all(
+        slots.map(async (which) => {
+          const k = locationFor(room, which);
+          if (await get(k)) await change(k, () => null);
+        }),
+      );
       samples.delete(key);
       scope = "";
       if (await get(backupKey(room))) await change(backupKey(room), () => null);
@@ -489,7 +657,7 @@ export async function POST(req: NextRequest) {
       return reply(await account(teacher));
     }
     const display = (r: Room) => ({
-      room: view(r, id),
+      room: view(r, id, "", !!teacher && b.library === true),
       student: s.id,
       vault: recoveryKey(code, teacher || id),
     });
@@ -498,7 +666,7 @@ export async function POST(req: NextRequest) {
         ? b.focus
         : "";
     const packet = (room: Room, rev = 0) => {
-      const safe = view(room, id, focus);
+      const safe = view(room, id, focus, !!teacher && b.library === true);
       const now = divide(safe),
         tag = hash(JSON.stringify(now)),
         cacheKey = key + ":" + id + ":" + room.owner + ":" + (s.device || "");
@@ -539,6 +707,7 @@ export async function POST(req: NextRequest) {
         });
         rev = 0;
       }
+      await Promise.all([periodic(v, key), flushMetrics(key, v)]);
       const prev = lastSeen.get(
         key + ":" + id + ":" + v.owner + ":" + (s.device || ""),
       );
@@ -572,7 +741,9 @@ export async function POST(req: NextRequest) {
               (c) =>
                 c.id === b.cid &&
                 !c.suspended &&
-                (c.stage === 1 || lateOpen(c, s.id)),
+                (c.stage === 1 ||
+                  lateOpen(c, s.id) ||
+                  (teacher && c.stage >= 5 && b.art === true)),
             ),
         );
         const photo = clean(b.photo, 1250000);
@@ -607,12 +778,17 @@ export async function POST(req: NextRequest) {
         const img = await get("image_" + clean(b.picture, 20));
         check(
           (teacher && r.uploads?.includes(b.picture)) ||
+            (showcase(r, id) as any[]).some((w) =>
+              w.art?.includes(b.picture),
+            ) ||
             (s.id && img?.owner === s.id) ||
             data.room.contests.some((c) =>
               c.works.some(
                 (w) =>
                   (w.picture === b.picture && w.picture) ||
-                  w.photos?.includes(b.picture),
+                  w.photos?.includes(b.picture) ||
+                  w.paperPhotos?.includes(b.picture) ||
+                  w.recovered?.images.includes(b.picture),
               ),
             ),
         );
@@ -623,23 +799,29 @@ export async function POST(req: NextRequest) {
       return reply(data);
     }
     const pictures: string[] =
-      a === "scan"
-        ? z.array(z.string().length(20)).min(1).max(5).parse(b.images)
-        : ["draft", "submit"].includes(a)
-          ? [
-              clean(b.picture, 20),
-              ...z
-                .array(z.string().length(20))
-                .max(4)
-                .parse(b.photos || []),
-            ].filter(Boolean)
-          : [];
+      teacher && a === "exhibit"
+        ? z
+            .array(z.string().length(20))
+            .max(5)
+            .parse(b.art || [])
+        : a === "scan"
+          ? z.array(z.string().length(20)).min(1).max(5).parse(b.images)
+          : ["draft", "submit"].includes(a)
+            ? [
+                clean(b.picture, 20),
+                ...z
+                  .array(z.string().length(20))
+                  .max(4)
+                  .parse(b.photos || []),
+              ].filter(Boolean)
+            : [];
     for (const picture of new Set(pictures)) {
       const img = await get("image_" + picture);
       check(
         img &&
           img.room === code &&
-          img.owner === (teacher && a === "scan" ? b.sid : s.id),
+          img.owner ===
+            (teacher && ["scan", "exhibit"].includes(a) ? b.sid : s.id),
       );
     }
     let savedAt = 0;
@@ -672,7 +854,14 @@ export async function POST(req: NextRequest) {
         if (savedAt) v.autoAt = savedAt;
         for (const k of pictures)
           check(v.uploads?.includes(k), "사진을 다시 첨부해 주세요.");
+        if (a === "exhibit" && pictures.length)
+          check(
+            v.contests
+              .find((c) => c.id === b.cid)
+              ?.works.find((w) => w.id === b.work)?.author === b.sid,
+          );
         mutate(launch(v), id, b);
+        receipt(v, b, id);
         return v;
       },
       [
@@ -680,7 +869,6 @@ export async function POST(req: NextRequest) {
         "submit",
         "review",
         "scratch",
-        "reflect",
         "vote",
         "help",
         "ack",

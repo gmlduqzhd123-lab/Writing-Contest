@@ -146,7 +146,7 @@ export const suggestionsByType: Record<number, string[]> = {
 export const durations = [
   [20, 12, 5, 3, 2, 100],
   [40, 23, 10, 7, 5, 200],
-  [80, 50, 20, 10, 10, 400],
+  [80, 45, 25, 10, 10, 400],
   [120, 70, 30, 20, 15, 600],
 ];
 export function timedLesson(grade: string, minutes: number, kind: number) {

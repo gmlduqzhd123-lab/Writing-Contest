@@ -14,17 +14,22 @@ export function divide(room: any): Parts {
     works,
     reviews,
     checkpoint,
+    receipts,
     earlier,
     scratch,
     ...c
   } of contests) {
     const p = c.id + ":";
     if (checkpoint) m[p + "backup"] = checkpoint;
+    if (receipts)
+      for (const [id, w] of Object.entries(receipts))
+        m[p + "receipt:" + id] = w;
     const notes = Object.keys(scratch || {});
     if (scratch) for (const k of notes) m[p + "scratch:" + k] = scratch[k];
     earlier?.forEach((point, i) => (m[p + "older:" + i] = point));
     m[p + "c"] = {
       ...c,
+      ...(receipts ? { receiptKeys: Object.keys(receipts) } : {}),
       ...(earlier ? { olderCount: earlier.length } : {}),
       ...(scratch ? { scratchKeys: notes } : {}),
       works: works.map((x) => x.id),
@@ -54,10 +59,17 @@ export function combine(m: Parts) {
     roster: roster.map((id) => m["s:" + id]),
     contests: contests.map((id) => {
       const p = id + ":",
-        { olderCount, scratchKeys, ...c } = m[p + "c"];
+        { receiptKeys, olderCount, scratchKeys, ...c } = m[p + "c"];
       return {
         ...c,
         checkpoint: m[p + "backup"],
+        ...(receiptKeys
+          ? {
+              receipts: Object.fromEntries(
+                receiptKeys.map((id) => [id, m[p + "receipt:" + id]]),
+              ),
+            }
+          : {}),
         ...(olderCount !== undefined
           ? {
               earlier: Array.from(

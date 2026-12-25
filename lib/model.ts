@@ -6,6 +6,7 @@ export type Student = {
   absent: boolean;
   session?: string;
   logoutAt?: number;
+  leftAt?: number;
   saving?: boolean;
   seen?: number;
   device?: string;
@@ -16,10 +17,12 @@ export type Student = {
   observed?: string;
   observations?: { at: number; text: string; term: string }[];
   goalText?: string;
+  editor?: boolean;
   consent?: boolean;
   bio?: string;
 };
 export type Work = {
+  recovered?: { body: string; title: string; at: number; images: string[] };
   id: string;
   author: string;
   title: string;
@@ -31,10 +34,14 @@ export type Work = {
   approved: boolean;
   revision?: string;
   reflection?: string[];
+  returnNote?: string;
+  waived?: string;
+  completedAt?: number;
   versions?: string[];
   avatar?: string;
   extraPrompt?: string;
   paper?: boolean;
+  paperPhotos?: string[];
   handoff?: string;
   corrections?: {
     key: string;
@@ -49,6 +56,8 @@ export type Work = {
   finalStamp?: string;
   finalAt?: number;
   batchId?: string;
+  goalCheck?: { text: string; met: boolean };
+  growth?: import("./round4").Growth;
   totals?: { chars: number; lines: number; reviews: number; revised?: boolean };
   teacherOnly?: boolean;
   feedback?: string;
@@ -61,6 +70,8 @@ export type Work = {
   quotes?: string[];
 };
 export type Review = {
+  quality?: string;
+  seconds?: number;
   by: string;
   work: string;
   marks: number[];
@@ -114,9 +125,15 @@ export type Options = {
   qualWeight?: number;
   tieRule?: string;
   planMinutes?: number;
+  requireQuote?: boolean;
+  requireImprove?: boolean;
   reflectionRequired?: boolean;
+  requiredAnswers?: number[];
 };
 export type Contest = Options & {
+  receipts?: Record<string, Work>;
+  seriesId?: string;
+  lessonNo?: number;
   id: string;
   checkpoint?: Contest;
   earlier?: Contest[];
@@ -144,6 +161,8 @@ export type Contest = Options & {
   pick?: string;
   closed?: boolean;
   suspended?: boolean;
+  explanation?: string;
+  closeAt?: number;
   late?: string[];
   lateUntil?: Record<string, number>;
   bulletin?: string;
@@ -158,6 +177,7 @@ export type Contest = Options & {
     }
   >;
   messages?: { at: number; kind: string; text: string; sid?: string }[];
+  fixedPeer?: number;
   qualifyingScores?: Score[];
   extraTime?: Record<string, number>;
   suspendedAt?: number;
@@ -172,7 +192,16 @@ export type Contest = Options & {
   batch?: { id: string; count: number; stage: number; at: number };
   awardsExtra?: Record<string, string>;
 };
+export type Edition = {
+  title: string;
+  pen: string;
+  body: string;
+  stamp: string;
+  at: number;
+};
 export type Room = {
+  today?: string;
+  publicationLog?: Record<string, { at: number; event: string }[]>;
   code: string;
   owner: string;
   name: string;
@@ -188,6 +217,10 @@ export type Room = {
     string,
     {
       stamp: string;
+      edition?: Edition;
+      art?: string[];
+      nominations?: string[];
+      previous?: Edition[];
       label: string;
       term: string;
       cheers: string[];
@@ -206,6 +239,8 @@ export type Room = {
   uploadTimes?: Record<string, number>;
 };
 export type Score = {
+  peerWeight?: number;
+  bonusPoints?: number;
   work: string;
   peer: number;
   teacher: number;
@@ -331,11 +366,19 @@ export function lateOpen(c: Contest, id: string, now = Date.now()) {
     !!c.late?.includes(id) &&
     [1, 2, 3].includes(c.stage) &&
     !c.finalists &&
-    (!c.lateUntil?.[id] || c.lateUntil[id] > now)
+    (!c.lateUntil?.[id] ||
+      c.lateUntil[id] > (c.suspended && c.suspendedAt ? c.suspendedAt : now))
   );
 }
 export function writingOpen(c: Contest, id: string) {
-  return !c.stored && (c.stage === 1 || lateOpen(c, id));
+  return (
+    !c.stored &&
+    ((c.stage === 1 &&
+      (!c.closeAt ||
+        c.closeAt >
+          (c.suspended && c.suspendedAt ? c.suspendedAt : Date.now()))) ||
+      lateOpen(c, id))
+  );
 }
 export function limits(c: Contest, w: Partial<Work>, id: string) {
   const issues: string[] = [];
@@ -355,7 +398,7 @@ export function grade(c: Contest): Score[] {
     : c.judging === judging[1]
       ? 100
       : c.method === methods[1]
-        ? 70
+        ? (c.fixedPeer ?? 70)
         : c.weight;
   if (friendly(c)) return [];
   const results = c.works
@@ -389,7 +432,11 @@ export function grade(c: Contest): Score[] {
         peer =
           (pts / Math.max(peers.length, 1) / Math.max(1, maximum(c))) * 100;
       const teacher = ((master?.points || 0) / maximum(c, true)) * 100;
-      const original = !prior && c.method === "원본 합산" && !w.teacherOnly;
+      const original =
+        !prior &&
+        c.method === "원본 합산" &&
+        c.fixedPeer === undefined &&
+        !w.teacherOnly;
       const possible = original
         ? expected.length * maximum(c) + (weight === 100 ? 0 : 200)
         : 100;
@@ -401,6 +448,10 @@ export function grade(c: Contest): Score[] {
       return {
         work: w.id,
         peer: round(peer),
+        peerWeight: original
+          ? round((100 * expected.length * maximum(c)) / Math.max(1, possible))
+          : weight,
+        bonusPoints: prior ? 0 : c.extras[w.id] || 0,
         teacher: round(teacher),
         total: round(total),
         possible,

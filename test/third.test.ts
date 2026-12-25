@@ -254,7 +254,7 @@ test("24 grade band lessons open with age appropriate tasks", () => {
   for (let b = 0; b < 3; b++)
     for (let i = 0; i < 8; i++) {
       const c = newContest(program(b, i));
-      expect(c.minutes).toBe([12, 23, 50][b]);
+      expect(c.minutes).toBe([12, 23, 45][b]);
       expect(c.prompts).toHaveLength(1);
     }
 });

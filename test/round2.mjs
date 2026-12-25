@@ -138,7 +138,13 @@ try {
   await step(t, "새로고침", "read");
   await click(t, "400자 원고지");
   await t.locator("#output img").first().waitFor();
-  assert.equal(await t.locator("#output section").count(), 3);
+  assert.equal(await t.locator("#output section").count(), 4);
+  assert.equal(
+    await t
+      .locator("#output img")
+      .evaluateAll((imgs) => new Set(imgs.map((x) => x.src)).size),
+    4,
+  );
   await t.pdf({
     path: ".local/" + pre + "-paper.pdf",
     preferCSSPageSize: true,

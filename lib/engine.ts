@@ -10,6 +10,7 @@ import {
   allocate,
   allowedReview,
   limits,
+  writingOpen,
   lateOpen,
   grade,
   judging,
@@ -27,7 +28,10 @@ import {
   type Review,
   type Student,
 } from "./model";
+import { fairness, closing, remainingSteps } from "./round4";
 import { preset } from "./catalog";
+import { measure } from "./round4";
+import { program } from "./program";
 export const uid = () => randomBytes(10).toString("hex");
 export function check(
   ok: unknown,
@@ -90,6 +94,8 @@ export const spec = z.object({
     ])
     .optional(),
   approveNotes: z.boolean().optional(),
+  requireQuote: z.boolean().optional(),
+  requireImprove: z.boolean().optional(),
   goal: num(2500).optional(),
   purpose: z.enum(["대회", "감상 나눔", "성장"]).optional(),
   term: z.string().max(30).optional(),
@@ -99,6 +105,7 @@ export const spec = z.object({
   tieRule: z.enum(["공동 진출", "교사 선택"]).optional(),
   planMinutes: num(360).optional(),
   reflectionRequired: z.boolean().optional(),
+  requiredAnswers: z.array(num(5)).max(6).optional(),
 });
 export function newContest(data: any) {
   const o = spec.parse(data);
@@ -214,6 +221,7 @@ export function proof(c: Contest, w: Work, s?: Student) {
         w.revision,
         w.picture,
         w.photos,
+        ...(w.paperPhotos?.length ? [w.paperPhotos] : []),
         s?.name,
         s?.bio,
         s?.consent,
@@ -226,6 +234,29 @@ export function proof(c: Contest, w: Work, s?: Student) {
       ]),
     )
     .digest("hex");
+}
+function edition(w: Work, stamp: string) {
+  return {
+    stamp,
+    body: w.revision || w.body,
+    title: w.title,
+    pen: w.pen,
+    at: Date.now(),
+  };
+}
+function publishEdition(r: Room, w: Work, next: ReturnType<typeof edition>) {
+  const item = r.exhibits![w.id];
+  const old = item.edition;
+  item.previous = [...(old ? [old] : []), ...(item.previous || [])]
+    .filter((x) => x.stamp !== next.stamp)
+    .slice(0, 4);
+  item.edition = next;
+  item.stamp = next.stamp;
+  item.lines = {};
+  item.cheers = [];
+  item.nominations = [];
+  delete item.token;
+  delete item.until;
 }
 function stripped(c: Contest): Contest {
   return { ...c, checkpoint: undefined, earlier: undefined, points: undefined };
@@ -256,6 +287,10 @@ function addLate(c: Contest, r: Room, w: Work, solo: boolean) {
 export function mutate(r: Room, id: string, b: any) {
   const t = id === "teacher",
     a = b.action;
+  function record(key: string, event: string) {
+    const map = (r.publicationLog ??= {});
+    map[key] = [{ at: Date.now(), event }, ...(map[key] || [])].slice(0, 60);
+  }
   const student = r.roster.find((s) => s.id === id);
   check(t || (student && !student.absent && !r.archived));
   if (!t && student) {
@@ -279,6 +314,29 @@ export function mutate(r: Room, id: string, b: any) {
       return;
     }
   }
+  if (t && a === "series") {
+    const band = num(2).parse(b.band),
+      seriesId = uid();
+    const goals = z.array(z.string().trim().max(500)).length(8).parse(b.goals),
+      dates = z.array(z.string().max(40)).length(8).parse(b.dates);
+    const term = clean(b.term, 30) || "8차시 수업";
+    const list = dates.map((start, i) => {
+      const o = program(band, i);
+      return {
+        ...newContest({ ...o, term, rule: goals[i] || o.rule, start }),
+        seriesId,
+        lessonNo: i + 1,
+      };
+    });
+    r.contests.unshift(...list);
+    return;
+  }
+  if (t && a === "editor") {
+    const st = r.roster.find((s) => s.id === b.sid);
+    check(st);
+    st.editor = b.value === true;
+    return;
+  }
   if (t && a === "keep") {
     r.keep = num(3, 1).parse(b.value);
     for (const c of r.contests) c.earlier = c.earlier?.slice(0, r.keep - 1);
@@ -289,6 +347,12 @@ export function mutate(r: Room, id: string, b: any) {
       .array(z.string().trim().min(1).max(300))
       .max(40)
       .parse(b.list);
+    return;
+  }
+  if (t && a === "today") {
+    const x = r.contests.find((c) => c.id === b.cid);
+    check(x?.stage && !x.stored);
+    r.today = b.remove ? undefined : x.id;
     return;
   }
   if (t && a === "roomNotice") {
@@ -332,7 +396,16 @@ export function mutate(r: Room, id: string, b: any) {
     }
     if (a === "consent") {
       s.consent = !!b.value;
-      if (!s.consent)
+      for (const x of r.contests)
+        for (const w of x.works)
+          if (w.author === s.id)
+            record(
+              w.id,
+              s.consent
+                ? "작품집 동의 확인"
+                : "수록 동의 철회 · 전시 및 공유 종료",
+            );
+      if (s.consent === false)
         for (const c of r.contests)
           for (const w of c.works)
             if (w.author === s.id) {
@@ -478,55 +551,90 @@ export function mutate(r: Room, id: string, b: any) {
   }
   if (["scan", "defer", "paperState"].includes(a))
     check(!c.suspended && !c.stored, "수업 재개 후 진행해 주세요.");
+  if (
+    !t &&
+    a === "goalCheck" &&
+    mine?.approved &&
+    c.stage >= 5 &&
+    student?.goalText
+  ) {
+    mine.goalCheck = { text: student.goalText, met: b.value === true };
+    return;
+  }
   if (t && a === "unlist" && work) {
+    record(work.id, "전시 및 공유 종료");
     if (r.exhibits) delete r.exhibits[work.id];
     return;
   }
   if (
     work?.approved &&
     c.stage >= 5 &&
-    ["exhibit", "share", "cheer", "line"].includes(a)
+    ["exhibit", "share", "cheer", "line", "nominate"].includes(a)
   ) {
     const author = r.roster.find((s) => s.id === work.author),
       stamp = proof(c, work, author);
-    check(
-      author?.consent && work.finalStamp === stamp && !r.archived,
-      "동의와 최종 검수를 확인하세요.",
-    );
+    check(author?.consent && !r.archived, "동의와 최종 검수를 확인하세요.");
     const items = (r.exhibits ??= {}),
       ex = items[work.id];
     if (t && a === "exhibit") {
       check(
-        stamp === b.proof && (work.revision || work.body),
+        work.finalStamp === stamp &&
+          stamp === b.proof &&
+          (work.revision || work.body),
         "최종 글을 확인하세요.",
       );
+      check(!ex, "이미 전시 중인 작품입니다.");
+      record(
+        work.id,
+        "학급 전시 동의 확인" + (b.art?.length ? " · 삽화 포함" : ""),
+      );
       items[work.id] = {
+        art: z
+          .array(z.string().length(20))
+          .max(5)
+          .parse(b.art || []),
         label: z
           .enum(["우리 반 작품", "이달의 작가", "명예의 전당"])
           .parse(b.label),
         term: clean(b.term, 30) || "우리 반",
         stamp,
+        edition: edition(work, stamp),
         cheers: [],
         lines: {},
       };
       return;
     }
-    check(ex?.stamp === stamp);
+    check(
+      ex && (ex.edition || (ex.stamp === stamp && work.finalStamp === stamp)),
+    );
     if (t && a === "share") {
       if (b.enable) {
         check(
-          b.consent === true && b.proof === stamp,
+          b.consent === true &&
+            b.proof === stamp &&
+            stamp === work.finalStamp &&
+            ex.stamp === stamp,
           "외부 공유 동의를 먼저 확인하세요.",
         );
+        record(work.id, "외부 공유 동의 확인 · 본문만 7일");
         ex.token = randomBytes(24).toString("hex");
         ex.until = Date.now() + 7 * 86400000;
       } else {
+        record(work.id, "외부 공유 중단");
         delete ex.token;
         delete ex.until;
       }
       return;
     }
     check(!t && work.author !== id);
+    if (a === "nominate") {
+      check(student?.editor);
+      const votes = ex.nominations || [];
+      ex.nominations = votes.includes(id)
+        ? votes.filter((x) => x !== id)
+        : votes.concat(id);
+      return;
+    }
     if (a === "cheer") {
       ex.cheers = ex.cheers.includes(id)
         ? ex.cheers.filter((x) => x !== id)
@@ -535,13 +643,25 @@ export function mutate(r: Room, id: string, b: any) {
     }
     if (a === "line") {
       const text = clean(b.text, 200);
-      check((work.revision || work.body).includes(text));
+      check((ex.edition?.body || work.revision || work.body).includes(text));
       ex.lines[id] = text;
       return;
     }
     check(false);
   }
-  if (t && a === "proof" && c.stage >= 5 && work?.approved && !c.stored) {
+  if (t && a === "restoreEdition" && work?.approved && c.stage >= 5) {
+    const old = r.exhibits?.[work.id]?.previous?.find(
+      (x) => x.stamp === b.stamp,
+    );
+    check(
+      old && r.roster.find((s) => s.id === work.author)?.consent && !r.archived,
+    );
+    record(work.id, "이전 전시본 복원 · 공유 종료");
+    publishEdition(r, work, old);
+    log("이전 전시본 복원");
+    return;
+  }
+  if (t && a === "proof" && c.stage >= 5 && work?.approved) {
     const author = r.roster.find((x) => x.id === work.author);
     check(author?.consent, "수록 동의를 먼저 확인하세요.");
     const stamp = proof(c, work, author);
@@ -550,11 +670,22 @@ export function mutate(r: Room, id: string, b: any) {
       "변경된 내용이 있어요. 새로고침 후 다시 확인하세요.",
     );
     check(
-      work.body || work.revision || work.picture,
+      work.body || work.revision || work.picture || work.paperPhotos?.length,
       "원고 또는 사진을 먼저 등록하세요.",
     );
-    if (r.exhibits && (b.cancel || work.finalStamp !== stamp))
-      delete r.exhibits[work.id];
+    if (r.exhibits?.[work.id]) {
+      if (b.cancel) delete r.exhibits[work.id];
+      else if (b.replace === true)
+        publishEdition(r, work, edition(work, stamp));
+    }
+    record(
+      work.id,
+      b.cancel
+        ? "검수 취소 · 전시 종료"
+        : b.replace
+          ? "수정본 교체 · 공유 종료"
+          : "작품집 검수 및 동의 확인",
+    );
     work.finalStamp = b.cancel ? undefined : stamp;
     work.finalAt = b.cancel ? undefined : Date.now();
     log("작품집 검수 " + (b.cancel ? "취소" : "완료"));
@@ -653,10 +784,10 @@ export function mutate(r: Room, id: string, b: any) {
     );
     const state = z.enum(["준비", "배부", "작성 중", "회수"]).parse(b.value);
     check(
-      !work.submitted || state === "회수",
+      !work.submitted || work.body || work.picture || state === "회수",
       "회수를 취소하려면 작품을 돌려주세요.",
     );
-    if (state === "회수") {
+    if (state === "회수" && !work.body && !work.picture) {
       work.submitted = true;
       work.activity = Date.now();
       work.version = (work.version || 0) + 1;
@@ -667,22 +798,24 @@ export function mutate(r: Room, id: string, b: any) {
   if (t && a === "scan" && peer && c.stage === 1) {
     const w = c.works.find((w) => w.author === peer.id);
     check(
-      (!w?.submitted || w.paper || w.title.startsWith("종이 작품")) &&
-        !w?.approved &&
-        !w?.body &&
-        !w?.picture &&
-        !w?.plan?.some(Boolean),
-      "학생의 기존 원고를 먼저 확인하세요.",
+      !w?.approved && !w?.paperPhotos?.length && !peer.absent,
+      "승인 여부와 기존 촬영본을 확인하세요.",
     );
     const pics = z.array(z.string().length(20)).min(1).max(5).parse(b.images);
+    if (w && (w.body || w.picture || w.plan?.some(Boolean))) {
+      w.paperPhotos = pics;
+      w.handoff = "회수";
+      w.paper = true;
+      return;
+    }
     const item = {
       title: clean(b.title) || w?.title || "종이 작품",
       paper: true,
       handoff: "회수",
       pen: w?.pen || "작가 " + (r.roster.indexOf(peer) + 1),
       prompt: w?.prompt || c.prompts[0],
-      picture: pics[0],
-      photos: pics.slice(1),
+      picture: "",
+      paperPhotos: pics,
       submitted: true,
       approved: false,
       activity: Date.now(),
@@ -735,32 +868,58 @@ export function mutate(r: Room, id: string, b: any) {
     log("자동 백업 복원");
     return;
   }
-  if (t && a === "suspend") {
+  if (t && a === "closeWriting" && c.stage === 1 && !c.suspended && !c.stored) {
+    c.closeAt = b.reopen ? undefined : Date.now() + 15000;
+    log(b.reopen ? "마감 해제" : "글쓰기 마감 예고");
+    return;
+  }
+  if (t && a === "suspend" && !c.stored) {
     c.suspended = !c.suspended;
     if (c.suspended) {
       c.suspendedAt = Date.now();
-    } else if (c.end && c.suspendedAt) c.end += Date.now() - c.suspendedAt;
+      c.explanation = clean(b.explanation, 500);
+    } else if (c.suspendedAt) {
+      const gap = Date.now() - c.suspendedAt;
+      if (c.end) c.end += gap;
+      if (c.closeAt && c.closeAt > c.suspendedAt) c.closeAt += gap;
+      for (const key of Object.keys(c.lateUntil || {}))
+        if (c.lateUntil![key] > c.suspendedAt) c.lateUntil![key] += gap;
+      delete c.explanation;
+      delete c.suspendedAt;
+    }
     log(c.suspended ? "수업 중단" : "수업 재개");
     return;
   }
+  if (t && a === "followUp" && c.stage === 6 && !c.stored && work?.approved) {
+    const reason = clean(b.reason, 180);
+    check(reason, "사유를 적어 주세요.");
+    work.waived = b.waive ? reason : undefined;
+    work.returnNote = b.waive ? undefined : reason;
+    delete work.completedAt;
+    log((b.waive ? "예외 완료" : "재작성 요청") + " · " + work.title);
+    return;
+  }
   if (t && a === "storeContest" && c.stage >= 5) {
-    if (!c.stored && c.reflectionRequired)
+    if (!c.stored) {
+      const q = closing(r, c);
+      check(!q.reports.length, "미처리 신고를 먼저 확인하세요.");
+      check(!q.hands.length, "도움 요청을 먼저 확인하세요.");
       check(
-        c.stage === 6 &&
-          c.works
-            .filter(
-              (w) =>
-                w.approved && !r.roster.find((s) => s.id === w.author)?.absent,
-            )
-            .every(
-              (w) =>
-                w.reflection?.some((a) => a.trim()) &&
-                w.revision &&
-                w.revision !== w.body,
-            ),
+        !q.reviews.length && !q.pending.length,
+        "미완료 심사와 승인 대기를 확인하세요.",
+      );
+      check(
+        !q.waiting.length || b.confirmSaving,
+        "저장 중인 학생을 확인하세요.",
+      );
+      check(
+        !c.reflectionRequired || (c.stage === 6 && !q.need.length),
         "고쳐쓰기와 되돌아보기를 먼저 완료해 주세요.",
       );
+      check(!q.need.some((w) => w.returnNote), "재작성 요청을 확인하세요.");
+    }
     c.stored = !c.stored;
+    if (c.stored && r.today === c.id) delete r.today;
     if (c.stored) {
       c.bulletin = "";
       c.signals = {};
@@ -938,7 +1097,29 @@ export function mutate(r: Room, id: string, b: any) {
     log("기존 예선 집계 정정 · 시상 내역 유지");
     return;
   }
+  if (
+    t &&
+    a === "weights" &&
+    c.stage === 3 &&
+    c.method === "원본 합산" &&
+    c.judging !== judging[1]
+  ) {
+    c.fixedPeer = b.value === null ? undefined : num().parse(b.value);
+    log(
+      c.fixedPeer === undefined
+        ? "원본 합산 복귀"
+        : "고정 비율 적용 · 친구 " + c.fixedPeer + "%",
+    );
+    return;
+  }
   if (t && a === "next") {
+    if (c.stage === 1 && c.closeAt)
+      check(Date.now() >= c.closeAt, "마감 저장을 기다려 주세요.");
+    if (c.stage === 3 && fairness(c).mixed)
+      check(
+        b.allowMixed === true,
+        "심사 인원이 달라요. 반영 비율을 먼저 확인하세요.",
+      );
     check(b.stage === c.stage && c.stage < 6, "현재 단계를 다시 확인하세요.");
     check(
       !(c.stage === 2 && c.format === "예선·결선" && !c.finalists),
@@ -982,6 +1163,7 @@ export function mutate(r: Room, id: string, b: any) {
       c.start = "";
     }
     if (c.stage === 1) {
+      delete c.closeAt;
       opening(c, r);
       c.late = [];
       c.lateUntil = {};
@@ -1018,6 +1200,7 @@ export function mutate(r: Room, id: string, b: any) {
       return;
     }
     if (c.stage === 2) {
+      delete c.closeAt;
       check(
         !c.finalists,
         "결선 시작 전으로 돌아가려면 자동 백업을 복원하세요.",
@@ -1046,7 +1229,12 @@ export function mutate(r: Room, id: string, b: any) {
       ),
       "학생이 선택한 글감을 삭제할 수 없습니다.",
     );
-    if (c.stage === 1 && (c.minutes !== o.minutes || b.clockMode === "until")) {
+    if (
+      c.stage === 1 &&
+      (c.minutes !== o.minutes ||
+        b.clockMode === "until" ||
+        b.clockMode === "restart")
+    ) {
       const mode = z
         .enum(["restart", "elapsed", "keep", "until"])
         .parse(b.clockMode ?? "elapsed");
@@ -1061,7 +1249,8 @@ export function mutate(r: Room, id: string, b: any) {
           "마감 시각을 24시간 이내로 지정하세요.",
         );
         c.remaining = remaining;
-        if (c.end || mode === "until") c.end = Date.now() + remaining * 1000;
+        if (c.end || mode === "until" || mode === "restart")
+          c.end = Date.now() + remaining * 1000;
       }
       o.start = "";
     }
@@ -1087,6 +1276,11 @@ export function mutate(r: Room, id: string, b: any) {
     c.stage === 1 &&
     [modes[2], modes[3]].includes(c.mode)
   ) {
+    for (const w of c.works)
+      if (!w.approved && !w.handoff) {
+        w.handoff = "준비";
+        w.paper = true;
+      }
     r.roster
       .filter((s) => !s.absent && !c.works.some((w) => w.author === s.id))
       .forEach((s, i) => {
@@ -1135,13 +1329,20 @@ export function mutate(r: Room, id: string, b: any) {
       w.approved = !b.refuse;
       if (c.stage > 1 && w.approved) addLate(c, r, w, !!b.teacherOnly);
       w.submitted = !b.refuse;
-      if (b.refuse && w.paper) w.handoff = "작성 중";
+      if (
+        b.refuse &&
+        w.paper &&
+        !w.body &&
+        !w.picture &&
+        !w.paperPhotos?.length
+      )
+        w.handoff = "작성 중";
     }
     return;
   }
   if (!t && ["draft", "submit"].includes(a)) {
     check(
-      (c.stage === 1 || (late && [2, 3].includes(c.stage))) && !mine?.submitted,
+      writingOpen(c, id) && !mine?.submitted,
       "이미 제출했거나 글쓰기 시간이 아닙니다.",
     );
     const extraPrompt = c.blend ? clean(b.extraPrompt, 180) : "";
@@ -1211,7 +1412,7 @@ export function mutate(r: Room, id: string, b: any) {
       prompt,
       avatar: clean(b.avatar, 8),
       extraPrompt,
-      paper: !!b.paper || c.mode === modes[2],
+      paper: !!mine?.handoff || !!b.paper || c.mode === modes[2],
       photos: z
         .array(z.string().length(20))
         .max(4)
@@ -1229,7 +1430,9 @@ export function mutate(r: Room, id: string, b: any) {
       body,
       picture,
       submitted: submitted && !!(body || picture),
-      handoff: submitted && !body && !picture ? "작성 중" : undefined,
+      handoff:
+        mine?.handoff ||
+        (submitted && !body && !picture ? "작성 중" : undefined),
       approved: false,
     };
     if (mine) Object.assign(mine, data);
@@ -1349,6 +1552,25 @@ export function mutate(r: Room, id: string, b: any) {
       "작품 속 문장을 선택해 주세요.",
     );
     check(note, "한 줄 평을 작성하세요.");
+    if (!t) {
+      const norm = (v: string) =>
+        v
+          .normalize("NFKC")
+          .replace(/[^가-힣ㄱ-ㅎㅏ-ㅣa-z0-9\p{L}]/giu, "")
+          .toLowerCase();
+      const improvement = clean(b.improve, 300);
+      check(
+        !prior?.request ||
+          norm(note) !== norm(prior.note) ||
+          norm(improvement) !== norm(prior.improve || ""),
+        "수정 전과 같은 의견입니다. 잘한 점이나 개선할 점을 더 구체적으로 적어 주세요.",
+      );
+      check(
+        !c.requireQuote || !work.body || clean(b.quote, 250),
+        "근거 문장을 골라 주세요.",
+      );
+      check(!c.requireImprove || improvement, "개선할 점을 적어 주세요.");
+    }
     const reviews = c.reviews.filter((x) => x.by === id && x.work !== work.id);
     const points = sum(marks);
     const flag = [
@@ -1369,6 +1591,10 @@ export function mutate(r: Room, id: string, b: any) {
     c.reviews.push({
       by: id,
       work: work.id,
+      seconds:
+        !t && Number.isFinite(b.seconds)
+          ? Math.min(3600, Math.max(0, b.seconds))
+          : undefined,
       marks,
       note,
       flag,
@@ -1390,6 +1616,16 @@ export function mutate(r: Room, id: string, b: any) {
       quote: clean(b.quote, 250),
       improve: clean(b.improve, 300),
     });
+    return;
+  }
+  if (t && a === "quality" && c.stage >= 2) {
+    const v = (b.qual ? c.preliminary : c.reviews)?.find(
+      (x) => x.by === b.by && x.work === b.work,
+    );
+    check(v && !v.invalid && v.by !== "teacher");
+    v.quality = z
+      .enum(["", "근거가 뚜렷해요", "구체적으로 썼어요", "예를 더 들어 보세요"])
+      .parse(b.value);
     return;
   }
   if (t && a === "moderate" && c.stage >= 2) {
@@ -1477,14 +1713,30 @@ export function mutate(r: Room, id: string, b: any) {
       .array(z.string().max(30))
       .max(60)
       .parse(b.applied || []);
-    mine.reflection = z.array(z.string().max(1500)).length(6).parse(b.answers);
+    const answers = z.array(z.string().max(1500)).length(6).parse(b.answers);
     const value = clean(b.text, 18000);
-    if (value && value !== mine.revision) {
+    const steps = remainingSteps(c, mine, answers, value);
+    check(
+      !(c.reflectionRequired || mine.returnNote) || !steps.length,
+      steps.join(" · "),
+    );
+    mine.reflection = answers;
+    delete mine.returnNote;
+    mine.completedAt = steps.length ? undefined : Date.now();
+    if (value && value !== (mine.revision || mine.body)) {
+      const item = r.exhibits?.[mine.id];
+      if (
+        item &&
+        !item.edition &&
+        item.stamp === mine.finalStamp &&
+        item.stamp === proof(c, mine, student)
+      )
+        item.edition = edition(mine, item.stamp);
       mine.versions = [...(mine.versions || []), value].slice(-5);
       mine.revision = value;
       delete mine.finalStamp;
       delete mine.finalAt;
-      if (r.exhibits) delete r.exhibits[mine.id];
+
       for (const item of mine.corrections || [])
         if (item.after && !value.includes(item.after)) {
           delete item.after;
@@ -1507,15 +1759,16 @@ export function showcase(r: Room, id: string, token = "") {
             !entry ||
             !who?.consent ||
             !w.approved ||
-            !w.finalStamp ||
-            entry.stamp !== w.finalStamp ||
-            proof(c, w, who) !== entry.stamp
+            (!entry.edition &&
+              (!w.finalStamp ||
+                entry.stamp !== w.finalStamp ||
+                proof(c, w, who) !== entry.stamp))
           )
             return [];
           const content = {
-            title: w.title,
-            pen: w.pen,
-            body: w.revision || w.body,
+            title: entry.edition?.title ?? w.title,
+            pen: entry.edition?.pen ?? w.pen,
+            body: entry.edition?.body ?? w.revision ?? w.body,
           };
           if (token)
             return entry.token === token && (entry.until || 0) > Date.now()
@@ -1525,6 +1778,13 @@ export function showcase(r: Room, id: string, token = "") {
             {
               ...content,
               work: w.id,
+              art: entry.art,
+              authorKey: createHash("sha256")
+                .update(r.code + who.id)
+                .digest("hex")
+                .slice(0, 20),
+              nominations: entry.nominations?.length || 0,
+              nominated: entry.nominations?.includes(id),
               cid: c.id,
               kind: c.kind,
               label: entry.label,
@@ -1539,11 +1799,13 @@ export function showcase(r: Room, id: string, token = "") {
         }),
   );
 }
-export function view(r: Room, id: string, focus = "") {
+export function view(r: Room, id: string, focus = "", library = false) {
   const summary = (c: Contest, person?: string) => ({
     ...spec.parse(c),
     id: c.id,
     stored: c.stored,
+    seriesId: c.seriesId,
+    lessonNo: c.lessonNo,
     summaryOnly: true,
     created: c.created,
     stage: c.stage,
@@ -1579,6 +1841,8 @@ export function view(r: Room, id: string, focus = "") {
         approved: true,
         submitted: true,
         prompt: w.prompt,
+        growth: measure(c, w),
+        goalCheck: w.goalCheck,
         totals: {
           ...units(w.revision || w.body),
           revised: !!w.revision && w.body !== w.revision,
@@ -1590,34 +1854,35 @@ export function view(r: Room, id: string, focus = "") {
   if (id === "teacher")
     return {
       ...r,
-      contests: r.contests.map(({ checkpoint, earlier, scratch, ...c }) =>
-        c.stored || (!!focus && c.id !== focus && c.stage === 6)
-          ? summary(c)
-          : {
-              points: checkpoint
-                ? [checkpoint, ...(earlier || [])].map(
-                    (x) => x.savedAt || c.savedAt || 0,
-                  )
-                : [],
-              ...c,
-              works: c.works.map((w) => ({
-                ...w,
-                proof:
-                  c.stage >= 5
-                    ? proof(
-                        c,
-                        w,
-                        r.roster.find((s) => s.id === w.author),
-                      )
-                    : undefined,
-              })),
-              scratch: Object.fromEntries(
-                Object.entries(scratch || {}).filter(([k]) =>
-                  k.startsWith("teacher/"),
+      contests: r.contests.map(
+        ({ checkpoint, earlier, scratch, receipts, ...c }) =>
+          !library && (c.stored || (!!focus && c.id !== focus && c.stage === 6))
+            ? summary(c)
+            : {
+                points: checkpoint
+                  ? [checkpoint, ...(earlier || [])].map(
+                      (x) => x.savedAt || c.savedAt || 0,
+                    )
+                  : [],
+                ...c,
+                works: c.works.map((w) => ({
+                  ...w,
+                  proof:
+                    c.stage >= 5
+                      ? proof(
+                          c,
+                          w,
+                          r.roster.find((s) => s.id === w.author),
+                        )
+                      : undefined,
+                })),
+                scratch: Object.fromEntries(
+                  Object.entries(scratch || {}).filter(([k]) =>
+                    k.startsWith("teacher/"),
+                  ),
                 ),
-              ),
-              canUndo: !!checkpoint,
-            },
+                canUndo: !!checkpoint,
+              },
       ),
     };
   const s = r.roster.find((s) => s.id === id);
@@ -1626,6 +1891,8 @@ export function view(r: Room, id: string, focus = "") {
     name: r.name,
     code: r.code,
     unit: r.unit,
+    grade: r.grade,
+    today: r.contests.find((x) => x.id === r.today && x.stage && !x.stored)?.id,
     notice: r.notice,
     roster: [
       {
@@ -1634,6 +1901,7 @@ export function view(r: Room, id: string, focus = "") {
         logoutAt: s.logoutAt,
         bio: s.bio,
         goalText: s.goalText,
+        editor: s.editor,
         consent: s.consent,
       },
     ],
@@ -1650,6 +1918,8 @@ export function view(r: Room, id: string, focus = "") {
         const options = spec.parse(c);
         return {
           ...options,
+          seriesId: c.seriesId,
+          lessonNo: c.lessonNo,
           judges: [],
           scratch: Object.fromEntries(
             Object.entries(c.scratch || {}).filter(([k]) =>
@@ -1659,6 +1929,9 @@ export function view(r: Room, id: string, focus = "") {
           bulletin: c.bulletin,
           signals: { [id]: c.signals?.[id] || {} },
           suspended: c.suspended,
+          suspendedAt: c.suspendedAt,
+          explanation: c.explanation,
+          closeAt: c.closeAt,
           finalists: c.finalists ? [] : undefined,
           created: c.created,
           late: lateOpen(c, id) ? [id] : [],
@@ -1702,6 +1975,7 @@ export function view(r: Room, id: string, focus = "") {
                       body: w.body,
                       picture: w.picture,
                       photos: w.photos,
+                      paperPhotos: w.paperPhotos,
                       prompt: w.prompt,
                       extraPrompt: w.extraPrompt,
                       pen:
