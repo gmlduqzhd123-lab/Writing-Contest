@@ -59,7 +59,29 @@ export function signature(room: Room) {
     ...room,
     roster: room.roster.map(({ seen, saving, ...rest }) => rest),
   };
-  return hash(JSON.stringify(copy));
+  // A fresh JSONB read and an incremental cache update may enumerate fields
+  // differently. Reviews are stored as keyed rows, other arrays retain order.
+  const ordered = (_key: string, value: any) => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      return value;
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((k) => [k, value[k]]),
+    );
+  };
+  return hash(
+    JSON.stringify(
+      {
+        ...copy,
+        contests: copy.contests.map((c) => ({
+          ...c,
+          reviews: c.reviews.map((row) => JSON.stringify(row, ordered)).sort(),
+        })),
+      },
+      ordered,
+    ),
+  );
 }
 export function entries(src: Room, dest: Room, submitted: boolean) {
   return src.contests.flatMap((c) =>

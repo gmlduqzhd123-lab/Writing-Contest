@@ -229,3 +229,29 @@ test("표현 분석과 코치는 본문에서 근거를 찾고 질문만 전달"
   expect(v.draft).toContain("먼저 재료를 준비한다");
   expect(v.question).toMatch(/\?$/);
 });
+
+import { signature } from "../lib/recovery";
+test("복원 미리보기는 서버의 필드 순서에 무관하고 글과 공지 변경에는 무효화됨", () => {
+  const { r } = finished();
+  const db = JSON.parse(
+    JSON.stringify(r, (_, x) =>
+      x && typeof x === "object" && !Array.isArray(x)
+        ? Object.fromEntries(Object.entries(x).reverse())
+        : x,
+    ),
+  );
+  const initial = signature(r);
+  expect(signature(db) === initial).toBe(true);
+  db.roster[0].saving = true;
+  db.roster[0].seen = 123456789;
+  db.contests[0].reviews.reverse();
+  expect(signature(db) === initial).toBe(true);
+  db.contests[0].works[0].body += "한 글자";
+  expect(signature(db) === initial).toBe(false);
+  const other = structuredClone(r);
+  other.notice = "다음 활동";
+  expect(signature(other) === initial).toBe(false);
+  const moved = structuredClone(r);
+  moved.contests[0].works.reverse();
+  expect(signature(moved) === initial).toBe(false);
+});
