@@ -221,6 +221,26 @@ try {
   await req(t, "proof", args);
   await req(t, "exhibit", { ...args, label: "이달의 작가", term: "겨울" });
   await req(second, "cheer", { work });
+  const stamp = (await req(second, "museum")).items[0].stamp;
+  await req(second, "bookComment", {
+    work,
+    stamp,
+    text: "파란 풍경이 떠올라요.",
+  });
+  assert.equal((await req(s, "museum")).items[0].comments.length, 0);
+  const comment = (await req(t, "museum")).items[0].comments[0].id;
+  await req(t, "moderateComment", { work, stamp, comment, publish: true });
+  await req(t, "spotlight", { work, stamp });
+  await req(t, "secondNote", {
+    work,
+    current: text,
+    text: "더 또렷해진 첫 문장이 좋아요.",
+  });
+  assert.equal(
+    (await req(s, "read")).room.contests[0].works.find((x) => x.id === work)
+      .secondNote.text,
+    "더 또렷해진 첫 문장이 좋아요.",
+  );
   await second.close();
   await click(s, "← 작가실");
   await click(s, "우리 반 문학관");
@@ -228,6 +248,7 @@ try {
   await snap(s, "shelf");
   await s.locator(".cover5").first().click();
   await s.locator(".reader5 article").waitFor();
+  await s.getByText("파란 풍경이 떠올라요.").waitFor();
   await s.locator(".library5 .type5 summary").click();
   await click(s, "밤 독서");
   await s.locator(".paperTone5-2").waitFor();

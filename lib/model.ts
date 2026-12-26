@@ -22,6 +22,7 @@ export type Student = {
   bio?: string;
 };
 export type Work = {
+  secondNote?: { text: string; at: number };
   recovered?: { body: string; title: string; at: number; images: string[] };
   id: string;
   author: string;
@@ -93,6 +94,7 @@ export type Review = {
   improve?: string;
 };
 export type Options = {
+  guide?: import("./classwork").Guide;
   name: string;
   kind: number;
   mode: string;
@@ -200,6 +202,8 @@ export type Edition = {
   at: number;
 };
 export type Room = {
+  journals?: Record<string, import("./classwork").Journal[]>;
+  books?: Record<string, import("./classwork").Shelf>;
   today?: string;
   publicationLog?: Record<string, { at: number; event: string }[]>;
   code: string;
@@ -223,6 +227,8 @@ export type Room = {
       previous?: Edition[];
       label: string;
       term: string;
+      featured?: boolean;
+      comments?: import("./classwork").Comment[];
       cheers: string[];
       lines: Record<string, string>;
       token?: string;
@@ -380,12 +386,18 @@ export function writingOpen(c: Contest, id: string) {
       lateOpen(c, id))
   );
 }
+import { mission } from "./classwork";
 export function limits(c: Contest, w: Partial<Work>, id: string) {
   const issues: string[] = [];
   if (!c.end && !lateOpen(c, id)) issues.push("타이머 정지 중");
   else if (!timeLeft(c, id) && !lateOpen(c, id)) issues.push("시간 종료");
   if (!w.paper && c.mode !== modes[2] && !(w.picture && !w.body)) {
     const m = units(w.body || "");
+    issues.push(
+      ...mission(c, w.body || "")
+        .filter((x) => !x.manual && !x.ok)
+        .map((x) => x.name),
+    );
     if (m.chars < c.words) issues.push(c.words - m.chars + "자 부족");
     if (m.lines < c.sentences) issues.push(c.sentences - m.lines + "문장 부족");
   }

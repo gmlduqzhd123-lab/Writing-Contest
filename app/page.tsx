@@ -1,4 +1,20 @@
 "use client";
+import {
+  Reader,
+  TeamPanel,
+  LessonTools,
+  Materials,
+  Missions,
+  ResultsControl,
+  Daily,
+  Publisher,
+  Analytics,
+  Again,
+  CoverArt,
+  Wall,
+  TeacherCoach,
+  StudentCoach,
+} from "./classroom";
 import { askFirst, askText, inform } from "./dialogs";
 import {
   useState as state,
@@ -410,6 +426,7 @@ function Classes({ data, login }: any) {
     <div className="split">
       <section>
         <h2>내 학급</h2>
+        <TeamPanel />
         {data.rooms.length === 0 && (
           <p>
             첫 학급을 만들면 이곳에 나타나요.
@@ -723,6 +740,8 @@ export default function App() {
         "student",
         "museum",
         "mine",
+        "daily",
+        "publisher",
         "manage",
         "board",
         "class",
@@ -998,6 +1017,17 @@ export default function App() {
           {tab === "classes" && <Classes data={data} login={login} />}
           {r && tab === "class" && <Dashboard />}
           {r && tab === "mine" && <MyWorks />}
+          {r && tab === "daily" && (
+            <Daily
+              r={r}
+              id={data.student || "teacher"}
+              vault={data.vault}
+              {...{ send, go, guard }}
+            />
+          )}
+          {r && data.student && tab === "publisher" && (
+            <Publisher r={r} id={data.student} {...{ send, go }} />
+          )}
           {r && ["create", "copy", "settings"].includes(tab) && (
             <Editor tab={tab} />
           )}
@@ -1135,6 +1165,7 @@ function Dashboard() {
           <strong title="학생 입장 코드">{r.code}</strong>
         </div>
       </div>
+      <button onClick={() => go("daily")}>매일 글쓰기 · 답장</button>
       <ClassroomSummary
         r={r}
         go={go}
@@ -1382,8 +1413,20 @@ function Progress() {
           .flatMap((t) => {
             const w = t.works.find((w) => w.author === s.id);
             const a = t.ranks.find((x) => x.work === w?.id);
-            return w?.approved && (a || (friendly(t) && t.stage === 6))
-              ? [{ t, w, a: a || { percent: 0 } }]
+            return w?.approved &&
+              (a ||
+                (friendly(t) && t.stage === 6) ||
+                (id !== "teacher" && t.stage >= 5))
+              ? [
+                  {
+                    t:
+                      !a && !friendly(t)
+                        ? { ...t, purpose: "성장", format: "감상 중심" }
+                        : t,
+                    w,
+                    a: a || { percent: 0 },
+                  },
+                ]
               : [];
           });
         return (
@@ -1779,6 +1822,7 @@ function Editor({ tab }: { tab: string }) {
     Object.fromEntries(
       [
         ...Object.keys(preset()),
+        "guide",
         "purpose",
         "planMinutes",
         "term",
@@ -1898,6 +1942,7 @@ function Editor({ tab }: { tab: string }) {
         </div>
       )}
       <h2>{tab === "settings" ? "대회 설정" : "새로운 글쓰기 대회"}</h2>
+      <LessonTools {...{ r, o, put }} />
       <div className="split">
         <section className="panel stack">
           {tab === "settings" && c?.stage === 1 && (
@@ -2615,7 +2660,14 @@ function Manage() {
       ))
     )
       return;
-    if (n === 4 && !(await askFirst("작가에게 점수와 상을 공개할까요?")))
+    if (
+      n === 4 &&
+      !(await askFirst(
+        c.guide?.score && c.guide.score !== "공개"
+          ? "심사평을 공개할까요? 점수와 수상 결과는 설정한 범위에서만 표시됩니다."
+          : "작가에게 점수와 상을 공개할까요?",
+      ))
+    )
       return;
     const allowMixed = n === 3 && fairness(c).mixed;
     if (
@@ -2810,6 +2862,12 @@ function Manage() {
                       </button>
                     ))}
                   </details>
+                )}
+                {!c.stored && (
+                  <>
+                    <ResultsControl {...{ send, c }} />
+                    <TeamPanel key={c.id} {...{ r, c, send }} />
+                  </>
                 )}
                 {n >= 1 && !c.stored && <ClassControls c={c} send={send} />}
                 {n === 2 && (
@@ -3413,6 +3471,7 @@ function Manage() {
                       {n === 6 && (
                         <>
                           <p>{w.feedback}</p>
+                          <Again key={w.revision} {...{ w, send, c, r }} />
                           <button
                             onClick={async () => {
                               const text = await askText(
@@ -3431,6 +3490,15 @@ function Manage() {
                       {w.recovered && <Recovered w={w} />}
                       {n >= 2 && w.body && <Corrections w={w} teacher />}
                       <Gallery w={w} />
+                      <Reader
+                        r={r}
+                        w={w}
+                        key={JSON.stringify([
+                          w.photos,
+                          w.picture,
+                          w.paperPhotos,
+                        ])}
+                      />
                       {w.revision && (
                         <>
                           <h4>고친 글</h4>
@@ -3604,7 +3672,10 @@ function Board() {
         )}
         <b>✦　{r.name}　✦</b>
         <h1>{c.name}</h1>
-        {c.stage < 5 || c.purpose === "감상 나눔" || c.purpose === "성장" ? (
+        {c.stage < 5 ||
+        (!!c.guide?.score && c.guide.score !== "공개") ||
+        c.purpose === "감상 나눔" ||
+        c.purpose === "성장" ? (
           <>
             <div className="join">
               <Qr code={r.code} />
@@ -3902,6 +3973,8 @@ function StudentHome() {
       )}
       {main && <FreeTime t={main} />}
       <div className="deskLinks5">
+        <button onClick={() => go("daily")}>매일 글쓰기</button>
+        <button onClick={() => go("publisher")}>나의 출판사</button>
         <button onClick={() => go("mine")}>
           <Feather />내 작품{" "}
           {
@@ -3978,6 +4051,12 @@ async function jpeg(file: File) {
 function Writer() {
   const { r, c, id, go, send, msg, guard, vault } = useApp();
   const existing = c.works.find((w) => w.author === id);
+  const hasMaterials = !!(
+    c.guide?.target ||
+    c.guide?.reading ||
+    c.guide?.media?.length ||
+    c.guide?.link
+  );
   const key = ["writing", r.code, c.id, id].join("-");
   const [v, update] = state<any>(
     () =>
@@ -4535,7 +4614,8 @@ function Writer() {
           </details>
         </section>
       )}
-      <div className={planning && !focus ? "plan-grid" : ""}>
+      <div className={(planning || hasMaterials) && !focus ? "plan-grid" : ""}>
+        {hasMaterials && !planning && !focus && <Materials {...{ r, c, id }} />}
         {planning && !focus && (
           <section className="panel stack">
             <h3>{lessons[c.kind][0]}</h3>
@@ -4654,6 +4734,12 @@ function Writer() {
                   wait={wait}
                 />
               </details>
+              <Reader
+                r={r}
+                w={v}
+                apply={restore}
+                key={JSON.stringify([v.photos, v.picture, v.paperPhotos])}
+              />
             </>
           )}
           {[modes[2], modes[3]].includes(c.mode) && (
@@ -4667,6 +4753,8 @@ function Writer() {
               처리돼요.
             </label>
           )}
+          {c.guide && <Missions {...{ c, v }} />}
+          {!!c.guide?.coach && <StudentCoach {...{ r, c, v }} />}
           {(c.support ?? 4) > 0 && (
             <WritingCoach c={c} v={v} plan={() => planView(true)} />
           )}
@@ -5008,6 +5096,12 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
             </button>
           </div>
         )}
+        {teacher && (
+          <TeacherCoach
+            {...{ r, c, w }}
+            apply={(note) => book.patch({ note })}
+          />
+        )}
         {!noScore && (
           <details>
             <summary>점수별 기준 보기</summary>
@@ -5016,7 +5110,10 @@ function ReviewForm({ w, next }: { w: Work; next: () => boolean }) {
                 <b>{row.label}</b>
                 {[1, 0.8, 0.6, 0.4, 0.2].map((x) => (
                   <p key={x}>
-                    {Math.round(x * row.max)}점 · {descriptor(row.label, x)}
+                    {Math.round(x * row.max)}점 ·{" "}
+                    {c.guide?.descriptors?.[c.rubric.indexOf(row)]?.split("\n")[
+                      x >= 0.9 ? 2 : x >= 0.6 ? 1 : 0
+                    ] || descriptor(row.label, x)}
                   </p>
                 ))}
               </div>
@@ -5191,7 +5288,11 @@ function Reflection() {
           <h3>
             {friendly(c)
               ? "서로의 글을 읽고 나눈 생각"
-              : (c.ranks[0]?.percent ?? "") + "점"}
+              : !c.ranks.length
+                ? c.guide?.score === "수정 후"
+                  ? "고친 글을 제출하면 점수가 보여요"
+                  : "글에 대한 의견을 읽어 보세요"
+                : c.ranks[0].percent + "점"}
             　{c.awards[w.id]} {c.awardsExtra?.[id]}
           </h3>
         </div>
@@ -5236,6 +5337,11 @@ function Reflection() {
             <p key={v.work}>내 심사평에 대한 선생님 말씀 · {v.quality}</p>
           ))}
         <h3>친구와 선생님의 한 줄 평</h3>
+        {w.secondNote && (
+          <div className="hint text6">
+            수정본에 온 답장 · {w.secondNote.text}
+          </div>
+        )}
         {w.feedback && <div className="hint">마지막 피드백 · {w.feedback}</div>}
         {(c.awards[w.id] || c.awardsExtra?.[id]) && (
           <button
@@ -7065,6 +7171,7 @@ function Portfolio({ rows, student: s, period }: any) {
           "· 퇴고 달인"}
       </b>
       <div className="hint">
+        <Analytics {...{ rows, s, r, id }} />
         <GrowthChart rows={rows} />
         {growth.map((x) => (
           <p key={x}>{x}</p>
@@ -8572,6 +8679,7 @@ function Museum() {
               onClick={() => turn(i)}
             >
               <small>
+                <CoverArt {...{ w, r }} />
                 {w.label === "이달의 작가" ? "★ " : ""}
                 {w.label}
               </small>
@@ -8624,7 +8732,9 @@ function Museum() {
       )}
       {list.map((w, i) => {
         const act = async (a, b = {}) => {
-          if (await send(a, { cid: w.cid, work: w.work, ...b })) {
+          if (
+            await send(a, { cid: w.cid, work: w.work, stamp: w.stamp, ...b })
+          ) {
             if (a === "unlist") turn(-1);
             await refresh();
           }
@@ -8663,6 +8773,7 @@ function Museum() {
               <Photo key={p} picture={p} />
             ))}
             <article style={{ fontSize, lineHeight }}>{w.body}</article>
+            <Wall {...{ w, id, act }} />
             {id === "teacher" ? (
               <button
                 onClick={async () => {

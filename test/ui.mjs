@@ -211,6 +211,23 @@ try {
     await t.locator("input[type=number]").first().waitFor();
     for (const el of await t.locator("input[type=number]").all())
       await el.fill("9");
+    if (!j) {
+      const ai = t
+        .locator("summary")
+        .filter({ hasText: "AI 첨삭 초안" })
+        .first();
+      await ai.click();
+      await click(t, "첨삭 초안 만들기");
+      const draft = t.getByLabel("초안 확인과 수정").first();
+      assert((await draft.inputValue()).length > 10);
+      await draft.fill("검토 후 직접 수정한 교사 의견");
+      await click(t, "검토한 초안 넣기");
+      assert.equal(
+        await t.getByPlaceholder("가장 기억").inputValue(),
+        "검토 후 직접 수정한 교사 의견",
+      );
+      await ai.click();
+    }
     await fill(t, "가장 기억", "마지막 문장이 특히 좋았습니다. " + j);
     await t.getByRole("button", { name: /심사 완료 ·/ }).click();
     if (!j)

@@ -229,7 +229,15 @@ export function printPages(
   const before = document.title;
   document.title = title;
   const color =
-    theme === "밤하늘" ? "#1e3157" : theme === "들판" ? "#156555" : "#ae4737";
+    theme === "밤하늘"
+      ? "#1e3157"
+      : theme === "들판"
+        ? "#156555"
+        : theme === "포도"
+          ? "#654386"
+          : theme === "바다"
+            ? "#125572"
+            : "#ae4737";
   box.innerHTML =
     "<style>@page{size:" +
     size +

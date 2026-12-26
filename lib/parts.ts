@@ -1,7 +1,7 @@
 // Each row is versioned independently. Arrays retain submission order.
 export type Parts = Record<string, any>;
 export function divide(room: any): Parts {
-  const { contests, roster, ...meta } = room;
+  const { contests, roster, journals, books, ...meta } = room;
   const m: Parts = {
     room: {
       ...meta,
@@ -9,6 +9,10 @@ export function divide(room: any): Parts {
       roster: roster.map((x) => x.id),
     },
   };
+  for (const [sid, rows] of Object.entries(journals || {}))
+    for (const j of rows as any[]) m["journal:" + sid + ":" + j.key] = j;
+  for (const [sid, shelf] of Object.entries(books || {}))
+    m["book:" + sid] = shelf;
   roster.forEach((x) => (m["s:" + x.id] = x));
   for (const {
     works,
@@ -51,11 +55,20 @@ export function divide(room: any): Parts {
 }
 export function combine(m: Parts) {
   const { contests, roster, ...meta } = m.room;
+  const journals: Parts = {},
+    books: Parts = {};
+  for (const [k, val] of Object.entries(m)) {
+    if (k.startsWith("journal:")) (journals[k.split(":")[1]] ??= []).push(val);
+    if (k.startsWith("book:")) books[k.split(":")[1]] = val;
+  }
+  for (const rows of Object.values(journals)) rows.sort((a, b) => b.at - a.at);
   const reviews: Parts = {};
   for (const [key, v] of Object.entries(m))
     if (key.includes(":r:")) (reviews[key.split(":")[0]] ??= []).push(v);
   return {
     ...meta,
+    ...(Object.keys(journals).length ? { journals } : {}),
+    ...(Object.keys(books).length ? { books } : {}),
     roster: roster.map((id) => m["s:" + id]),
     contests: contests.map((id) => {
       const p = id + ":",

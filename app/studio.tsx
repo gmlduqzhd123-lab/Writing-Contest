@@ -1,4 +1,5 @@
 "use client";
+import { LessonTools } from "./classroom";
 import { useState, useEffect } from "react";
 import {
   ArrowRight,
@@ -147,7 +148,19 @@ export function QuickStart({
       base = preset(kind);
     const keep =
       kind === o.kind
-        ? { prompts: o.prompts, name: o.name, rule: o.rule }
+        ? {
+            prompts: o.prompts,
+            name: o.name,
+            rule: o.rule,
+            ...(o.guide
+              ? {
+                  rubric: o.rubric,
+                  words: o.words,
+                  sentences: o.sentences,
+                  policy: o.policy,
+                }
+              : {}),
+          }
         : {
             prompts: base.prompts.slice(0, 3),
             name: o.name === titles[o.kind] ? base.name : o.name,
@@ -235,6 +248,7 @@ export function QuickStart({
           </button>
         ))}
       </div>
+      <LessonTools {...{ r, o, put }} />
       <div className="wizard5">
         <section className="panel stack">
           {step === 0 && (

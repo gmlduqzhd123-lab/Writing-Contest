@@ -29,6 +29,8 @@ import {
   type Student,
 } from "./model";
 import { fairness, closing, remainingSteps } from "./round4";
+import { classroomAction, guideSchema } from "./class-actions";
+import { reveal } from "./classwork";
 import { preset } from "./catalog";
 import { measure } from "./round4";
 import { program } from "./program";
@@ -48,6 +50,7 @@ export const clean = (v: unknown, n = 120) =>
 const str = z.string().trim().min(1).max(180);
 const num = (max = 100, min = 0) => z.number().int().min(min).max(max);
 export const spec = z.object({
+  guide: guideSchema.optional(),
   name: str,
   kind: num(11),
   mode: z.enum(modes),
@@ -109,6 +112,10 @@ export const spec = z.object({
 });
 export function newContest(data: any) {
   const o = spec.parse(data);
+  check(
+    !o.guide?.maximum || o.guide.maximum >= o.words,
+    "최대 글자 수를 최소 글자 수 이상으로 설정하세요.",
+  );
   if (o.purpose === "감상 나눔" || o.purpose === "성장") {
     if (friendly(o)) {
       o.format = "감상 중심";
@@ -255,6 +262,8 @@ function publishEdition(r: Room, w: Work, next: ReturnType<typeof edition>) {
   item.lines = {};
   item.cheers = [];
   item.nominations = [];
+  delete item.comments;
+  delete item.featured;
   delete item.token;
   delete item.until;
 }
@@ -293,6 +302,7 @@ export function mutate(r: Room, id: string, b: any) {
   }
   const student = r.roster.find((s) => s.id === id);
   check(t || (student && !student.absent && !r.archived));
+  if (classroomAction(r, id, b)) return;
   if (!t && student) {
     student.seen = Date.now();
     if (a === "goalText") {
@@ -1744,6 +1754,7 @@ export function mutate(r: Room, id: string, b: any) {
         item.edition = edition(mine, item.stamp);
       mine.versions = [...(mine.versions || []), value].slice(-5);
       mine.revision = value;
+      delete mine.secondNote;
       delete mine.finalStamp;
       delete mine.finalAt;
 
@@ -1789,6 +1800,11 @@ export function showcase(r: Room, id: string, token = "") {
               ...content,
               work: w.id,
               art: entry.art,
+              stamp: entry.stamp,
+              featured: entry.featured,
+              comments: (entry.comments || [])
+                .filter((v) => id === "teacher" || v.approved || v.by === id)
+                .map(({ by, ...v }) => ({ ...v, mine: by === id })),
               authorKey: createHash("sha256")
                 .update(r.code + who.id)
                 .digest("hex")
@@ -1827,17 +1843,36 @@ export function view(r: Room, id: string, focus = "", library = false) {
     extras: {},
     reviews: [],
     canUndo: false,
-    awards: person
-      ? Object.fromEntries(
-          c.works
-            .filter((w) => w.author === person)
-            .map((w) => [w.id, c.awards[w.id]]),
-        )
-      : c.awards,
-    awardsExtra: person ? { [person]: c.awardsExtra?.[person] } : c.awardsExtra,
+    awards:
+      person &&
+      !reveal(
+        c,
+        c.works.find((x) => x.author === person),
+      )
+        ? {}
+        : person
+          ? Object.fromEntries(
+              c.works
+                .filter((w) => w.author === person)
+                .map((w) => [w.id, c.awards[w.id]]),
+            )
+          : c.awards,
+    awardsExtra:
+      person &&
+      !reveal(
+        c,
+        c.works.find((x) => x.author === person),
+      )
+        ? {}
+        : person
+          ? { [person]: c.awardsExtra?.[person] }
+          : c.awardsExtra,
     ranks: c.ranks.filter(
       (x) =>
-        !person || c.works.some((w) => w.author === person && w.id === x.work),
+        !person ||
+        c.works.some(
+          (w) => w.author === person && w.id === x.work && reveal(c, w),
+        ),
     ),
     works: c.works
       .filter((w) => w.approved && (!person || w.author === person))
@@ -1864,6 +1899,20 @@ export function view(r: Room, id: string, focus = "", library = false) {
   if (id === "teacher")
     return {
       ...r,
+      // Keep individual journal bodies out of routine teacher sync. Load only selected entries.
+      journals:
+        r.journals &&
+        Object.fromEntries(
+          Object.entries(r.journals).map(([sid, items]) => [
+            sid,
+            items.map(({ body, reply, ...j }) => ({
+              ...j,
+              body: "",
+              reply: undefined,
+              hasReply: !!reply,
+            })),
+          ]),
+        ),
       contests: r.contests.map(
         ({ checkpoint, earlier, scratch, receipts, ...c }) =>
           !library && (c.stored || (!!focus && c.id !== focus && c.stage === 6))
@@ -1904,6 +1953,8 @@ export function view(r: Room, id: string, focus = "", library = false) {
     grade: r.grade,
     today: r.contests.find((x) => x.id === r.today && x.stage && !x.stored)?.id,
     notice: r.notice,
+    journals: r.journals?.[id] ? { [id]: r.journals[id] } : undefined,
+    books: r.books?.[id] ? { [id]: r.books[id] } : undefined,
     roster: [
       {
         id,
@@ -1924,7 +1975,8 @@ export function view(r: Room, id: string, focus = "", library = false) {
         const tasks = (c.tasks[id] || []).filter((k) =>
           c.works.some((w) => w.id === k && w.approved),
         );
-        const show = c.stage >= 5;
+        const show = c.stage >= 5,
+          scores = show && reveal(c, mine);
         const options = spec.parse(c);
         return {
           ...options,
@@ -1953,7 +2005,7 @@ export function view(r: Room, id: string, focus = "", library = false) {
           lesson: c.lesson,
           selectedEdit: c.selectedEdit,
           sharedEdits: { [id]: c.sharedEdits?.[id] },
-          awardsExtra: show ? { [id]: c.awardsExtra?.[id] } : {},
+          awardsExtra: scores ? { [id]: c.awardsExtra?.[id] } : {},
           pick: c.votes?.[id] || "",
           id: c.id,
           stage: c.stage,
@@ -1970,6 +2022,8 @@ export function view(r: Room, id: string, focus = "", library = false) {
               ? [
                   {
                     ...w,
+                    feedback: show ? w.feedback : undefined,
+                    secondNote: show ? w.secondNote : undefined,
                     corrections: show ? w.corrections : undefined,
                     finalStamp: undefined,
                   },
@@ -1977,7 +2031,7 @@ export function view(r: Room, id: string, focus = "", library = false) {
               : w.approved &&
                   ((c.stage >= 2 &&
                     (tasks.includes(w.id) || w.id === c.featured)) ||
-                    (show && c.awards[w.id]))
+                    (scores && c.guide?.score !== "수정 후" && c.awards[w.id]))
                 ? [
                     {
                       id: w.id,
@@ -1989,7 +2043,7 @@ export function view(r: Room, id: string, focus = "", library = false) {
                       prompt: w.prompt,
                       extraPrompt: w.extraPrompt,
                       pen:
-                        !c.anonymous || (show && c.awards[w.id]) ? w.pen : "",
+                        !c.anonymous || (scores && c.awards[w.id]) ? w.pen : "",
                       approved: true,
                     },
                   ]
@@ -2014,13 +2068,17 @@ export function view(r: Room, id: string, focus = "", library = false) {
                       improve: v.improve,
                       ref: hashNote(v),
                       by: v.by === "teacher" ? "teacher" : "peer",
-                      marks: v.marks,
+                      marks: scores ? v.marks : [],
                     },
                   ]
                 : [],
           ),
-          awards: show ? c.awards : {},
-          ranks: show
+          awards: scores
+            ? c.guide?.score === "수정 후" && mine
+              ? { [mine.id]: c.awards[mine.id] }
+              : c.awards
+            : {},
+          ranks: scores
             ? c.ranks
                 .filter((x) => x.work === mine?.id)
                 .map(({ rank, ...x }) => x)

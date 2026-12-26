@@ -1,3 +1,4 @@
+import { team, clearTeam } from "../../lib/team";
 import { NextRequest, NextResponse } from "next/server";
 import { randomInt } from "node:crypto";
 import { divide, diffParts, type Parts } from "../../lib/parts";
@@ -409,6 +410,114 @@ export async function POST(req: NextRequest) {
     write = !["read", "photo", "sync", "museum", "session", "stats"].includes(
       a,
     );
+
+    if (a === "journalTexts") {
+      const room: Room = await get(key);
+      allow(room, s);
+      check(teacher);
+      const sid = z
+        .string()
+        .regex(/^[0-9a-f]{20}$/)
+        .parse(b.sid);
+      const keys = z
+        .array(z.string().regex(/^[0-9a-f]{20}$/))
+        .min(1)
+        .max(30)
+        .parse(b.keys);
+      return reply({
+        items: (room.journals?.[sid] || []).filter((x) => keys.includes(x.key)),
+      });
+    }
+    if (
+      ["teamInvite", "teamRead", "teamJoin", "teamNote", "teamRevoke"].includes(
+        a,
+      )
+    ) {
+      check(teacher);
+      return reply(await team(await get(key), teacher, b));
+    }
+    if (a === "teachingFile" || a === "material") {
+      const room: Room = await get(key);
+      allow(room, s);
+      if (a === "teachingFile") {
+        check(teacher && !room.archived);
+        const name = z.string().trim().min(1).max(95).parse(b.name);
+        const input = z.string().max(2850000).parse(b.data);
+        const head = /^data:(application\/pdf|image\/jpeg);base64,/.exec(input);
+        check(head, "사진이나 PDF를 선택하세요.");
+        let bytes = Buffer.from(input.slice(head[0].length), "base64");
+        check(bytes.length <= 2097152, "첨부는 2MB까지 가능합니다.");
+        if (head[1] === "image/jpeg")
+          bytes = await sharp(bytes, { limitInputPixels: 16000000 })
+            .rotate()
+            .resize({ width: 1500, withoutEnlargement: true })
+            .jpeg({ quality: 83 })
+            .toBuffer();
+        else
+          check(
+            bytes.subarray(0, 5).toString() === "%PDF-",
+            "PDF를 다시 확인하세요.",
+          );
+        const file = { id: uid(), name, type: head[1] };
+        await change(key, (v: Room) => {
+          allow(v, s);
+          check(
+            (v.uploads?.length || 0) < 600,
+            "학급 자료 한도에 도달했습니다.",
+          );
+          (v.uploads ??= []).push(file.id);
+          (v.mediaBytes ??= {})[file.id] = bytes.length;
+          (v.uploadTimes ??= {})[file.id] = Date.now();
+          return v;
+        });
+        await change("image_" + file.id, () => ({
+          room: code,
+          teaching: true,
+          type: file.type,
+          data: bytes.toString("base64"),
+        }));
+        return reply({ file });
+      }
+      const ref = z
+        .string()
+        .regex(/^[a-f0-9]{20}$/)
+        .parse(b.file);
+      check(
+        room.uploads?.includes(ref) &&
+          (teacher ||
+            room.contests.some(
+              (x) =>
+                x.id === b.cid &&
+                !!x.stage &&
+                !x.stored &&
+                x.guide?.media?.some((f) => f.id === ref),
+            )),
+      );
+      const file = await get("image_" + ref);
+      check(file?.room === code && file.teaching === true);
+      return reply({ type: file.type, data: file.data });
+    }
+    if (
+      teacher &&
+      ["create", "settings", "template"].includes(a) &&
+      b.options?.guide?.media?.length
+    ) {
+      const room: Room = await get(key);
+      allow(room, s);
+      const refs = spec.parse(b.options).guide?.media || [];
+      for (const ref of refs) {
+        check(
+          room.uploads?.includes(ref.id),
+          "수업 자료를 다시 첨부해 주세요.",
+        );
+        const item = await get("image_" + ref.id);
+        check(
+          item?.room === code &&
+            item.teaching === true &&
+            item.type === ref.type,
+        );
+      }
+    }
     if (teacher && a === "transfer") {
       const room = await get(key);
       allow(room, s);
@@ -422,7 +531,9 @@ export async function POST(req: NextRequest) {
           names: b.names === true ? room.roster.map((s) => s.name) : [],
         },
         undefined,
-        room.templates,
+        room.templates.map((t) =>
+          t.guide ? { ...t, guide: { ...t.guide, media: [] } } : t,
+        ),
       );
     }
     if (teacher && a === "stats") {
@@ -569,6 +680,7 @@ export async function POST(req: NextRequest) {
         );
         return b.work ? restoreOne(v, src, args) : restoreAll(v, src);
       });
+      if (!b.work) await clearTeam(current);
       return reply({ room: view(restored, "teacher") });
     }
     if (teacher && a === "tidy") {
@@ -577,12 +689,16 @@ export async function POST(req: NextRequest) {
       const used = (room?: Room) => {
         const ids = new Set<string>();
         const visit = (c: Room["contests"][number]) => {
+          for (const f of c.guide?.media || []) ids.add(f.id);
           for (const w of [...c.works, ...Object.values(c.receipts || {})])
             for (const k of photos(w)) if (k) ids.add(k);
           if (c.checkpoint) visit(c.checkpoint);
           c.earlier?.forEach(visit);
         };
         room?.contests.forEach(visit);
+        room?.templates?.forEach((t) =>
+          t.guide?.media?.forEach((f) => ids.add(f.id)),
+        );
         for (const x of Object.values(room?.exhibits || {}))
           x.art?.forEach((k) => ids.add(k));
         return ids;
@@ -623,6 +739,7 @@ export async function POST(req: NextRequest) {
     if (a === "delete" && teacher) {
       const room: Room = await get(key);
       allow(room, s);
+      await clearTeam(room);
       const images = new Set([
         ...(room.uploads || []),
         ...room.contests
@@ -890,6 +1007,7 @@ export async function POST(req: NextRequest) {
         ? b.cid
         : "",
     );
+    if (a === "archive" && r.archived) await clearTeam(r);
     return b.tag ? packet(r) : reply(display(r));
   } catch (e: any) {
     if (e instanceof z.ZodError)

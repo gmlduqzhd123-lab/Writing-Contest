@@ -1,5 +1,6 @@
 import "./style.css";
 import "./studio.css";
+import "./classroom.css";
 export const metadata = {
   title: "엽쌤스쿨배 글쓰기 대회",
   description: "우리 반 모두가 작가이자 심사위원이 되는 시간",
