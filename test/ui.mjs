@@ -1,3 +1,4 @@
+import { automateDialogs } from "./dialog.mjs";
 import { chromium, webkit } from "@playwright/test";
 import { strict as assert } from "node:assert";
 import fs from "node:fs/promises";
@@ -21,6 +22,7 @@ const create = async (browser, width, height, mobile = false) => {
   p.on("dialog", async (d) =>
     d.accept(d.type() === "prompt" ? code : undefined),
   );
+  await automateDialogs(p, () => code);
   p.setDefaultTimeout(24000);
   return p;
 };
@@ -108,6 +110,9 @@ try {
   assert.equal((await restored.json()).room.roster.length, 2);
   await click(t, "← 학급으로");
   await click(t, "대회 만들기");
+  await click(t, "상세 설정");
+  await click(t, "장기 대회 · 전원 심사");
+  await t.getByLabel("선생님이 승인한 한 줄 평만 공개").uncheck();
   await visible(t, "대회 개최");
   await shot(t, "editor");
   await click(t, "대회 개최");
@@ -159,8 +164,14 @@ try {
     console.log("submitted & restored", i);
   }
   await click(t, "새로고침");
+  await t
+    .locator(".manage5 button")
+    .filter({ hasText: /^작품/ })
+    .first()
+    .click();
   await click(t, "제출작 모두 승인");
   await t.getByText("승인 완료").first().waitFor();
+  await click(t, "수업 현황");
   await click(t, "상호 심사 시작");
   await visible(t, "교사 채점하기");
   await shot(t, "admin");
@@ -229,7 +240,10 @@ try {
   await shot(t, "board");
   await click(t, "← 대회 관리");
   await click(t, "되돌아보기 시작");
+  await visible(t, "대회 별도 보관");
+  await click(t, "인쇄·작품집");
   await visible(t, "작품집 만들기");
+  await click(t, "수업 현황");
   await click(s, "대회 새로고침");
   await click(s, "내 결과 · 되돌아보기");
   await s.locator("textarea").first().fill("따뜻한 느낌이 들었다.");
@@ -238,6 +252,7 @@ try {
   await visible(s, "고친 글과 생각");
   await click(t, "새로고침");
   await t.waitForTimeout(700);
+  await click(t, "인쇄·작품집");
   await click(t, "작품집 만들기");
   for (const row of await t.locator(".proofread").all()) {
     await row.locator("summary").first().click();

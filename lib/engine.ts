@@ -422,7 +422,17 @@ export function mutate(r: Room, id: string, b: any) {
   }
   if (t) {
     if (a === "create") {
-      r.contests.unshift(newContest(b.options));
+      const created = newContest(b.options);
+      if (b.startNow === true)
+        check(
+          !r.archived && !created.start,
+          "보관 여부와 예약 시간을 확인하세요.",
+        );
+      r.contests.unshift(created);
+      if (b.startNow === true) {
+        mutate(r, id, { cid: created.id, action: "next", stage: 0 });
+        r.today = created.id;
+      }
       return;
     }
     if (a === "template") {

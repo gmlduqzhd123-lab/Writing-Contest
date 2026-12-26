@@ -1,3 +1,4 @@
+import { automateDialogs } from "./dialog.mjs";
 import { chromium, webkit } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
@@ -21,6 +22,7 @@ const click = (p, n) =>
 let code, cid;
 const errors = [];
 for (const p of [t, s]) {
+  await automateDialogs(p, () => "작품 제출에 도움이 필요해요");
   p.setDefaultTimeout(14000);
   p.on("pageerror", (e) => errors.push(e.message));
   p.on("dialog", (d) => d.accept("작품 제출에 도움이 필요해요"));

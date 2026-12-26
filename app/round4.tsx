@@ -1,4 +1,5 @@
 "use client";
+import { askFirst, askText, inform } from "./dialogs";
 import { useState, useEffect, useRef } from "react";
 import { fairness, closing, remainingSteps } from "../lib/round4";
 import {
@@ -145,8 +146,8 @@ export function FinishPanel({
                 {[false, true].map((waive) => (
                   <button
                     key={String(waive)}
-                    onClick={() => {
-                      const reason = prompt(
+                    onClick={async () => {
+                      const reason = await askText(
                         waive ? "예외 완료 사유" : "학생에게 보낼 재작성 요청",
                       );
                       if (reason)
@@ -169,12 +170,12 @@ export function FinishPanel({
           ))}
       </details>
       <button
-        onClick={() => {
+        onClick={async () => {
           if (
             !q.waiting.length ||
-            confirm(
+            (await askFirst(
               "저장이 끝났는지 확인하셨나요? 미전송 원고가 남을 수 있습니다.",
-            )
+            ))
           )
             send("storeContest", { confirmSaving: !!q.waiting.length });
         }}
@@ -189,8 +190,8 @@ export function ClassControls({ c, send }: Pick<Panel, "c" | "send">) {
     <>
       {!c.suspended && (
         <button
-          onClick={() => {
-            const explanation = prompt("학생 화면에 띄울 설명");
+          onClick={async () => {
+            const explanation = await askText("학생 화면에 띄울 설명");
             if (explanation) send("suspend", { explanation });
           }}
         >
@@ -200,12 +201,12 @@ export function ClassControls({ c, send }: Pick<Panel, "c" | "send">) {
       {c.stage === 1 && (
         <button
           disabled={c.suspended}
-          onClick={() => {
+          onClick={async () => {
             if (
               c.closeAt ||
-              confirm(
+              (await askFirst(
                 "15초 후 글쓰기를 잠급니다. 마감 전에 원고를 저장하고 제출하도록 안내하세요.",
-              )
+              ))
             )
               send("closeWriting", { reopen: !!c.closeAt });
           }}

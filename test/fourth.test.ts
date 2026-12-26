@@ -295,3 +295,30 @@ test("receipt and pre-restore state stay private; scored work is not overwritten
   t("consent", { sid, value: false });
   expect(restoreAll(r, before).roster[0].consent).toBe(false);
 });
+
+test("즉시 시작은 새 수업만 열고 학생에게 오늘의 수업으로 전달한다", () => {
+  const { r, t, c } = make(5);
+  const before = JSON.stringify(c);
+  t("create", { options: { ...preset(), name: "즉시 시작" }, startNow: true });
+  const x = r.contests[0];
+  expect(x.stage).toBe(1);
+  expect(x.end).toBeGreaterThan(Date.now());
+  expect(r.today).toBe(x.id);
+  expect(view(r, r.roster[0].id).today).toBe(x.id);
+  expect(JSON.stringify(c)).toBe(before);
+});
+test("예약 수업과 보관 학급은 즉시 시작 거부", () => {
+  const { r, t } = make(3);
+  expect(() =>
+    t("create", {
+      options: {
+        ...preset(),
+        start: new Date(Date.now() + 360000).toISOString(),
+      },
+      startNow: true,
+    }),
+  ).toThrow();
+  r.archived = true;
+  expect(() => t("create", { options: preset(), startNow: true })).toThrow();
+  expect(r.contests.length).toBe(1);
+});

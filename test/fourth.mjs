@@ -1,3 +1,4 @@
+import { automateDialogs } from "./dialog.mjs";
 import { chromium, webkit } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
@@ -17,6 +18,7 @@ let code,
   errors = [],
   signed = false;
 for (const p of [s, t]) {
+  await automateDialogs(p, undefined);
   p.setDefaultTimeout(13000);
   p.on("pageerror", (e) => errors.push(e.message));
   p.on("dialog", (d) => d.accept());
@@ -69,10 +71,7 @@ try {
   await t.goto(base);
   await click(t, /네 번째 수업 검증/);
   await click(t, "대회 만들기");
-  await t
-    .getByText(/학년군별 글쓰기 수업/)
-    .first()
-    .click();
+  await click(t, "8차시 프로그램");
   await t.getByText("8차시 일괄 개설 · 일정과 목표").first().click();
   await t
     .getByLabel("1차시 목표", { exact: true })
@@ -158,18 +157,21 @@ try {
   await t.locator(".live.masked").waitFor();
   await click(t, "교사용 화면");
   await step(t, "새로고침", "read");
+  await t
+    .locator(".manage5 button")
+    .filter({ hasText: /^작품/ })
+    .first()
+    .click();
   await t.locator("summary").filter({ hasText: "종이 수업" }).first().click();
   const img = await QRCode.toBuffer(
     base + "/?join=" + code + "&paper=" + work,
     { width: 500 },
   );
-  await t
-    .getByLabel(/활동지 QR 촬영/)
-    .setInputFiles({
-      name: "practice.png",
-      mimeType: "image/png",
-      buffer: img,
-    });
+  await t.getByLabel(/활동지 QR 촬영/).setInputFiles({
+    name: "practice.png",
+    mimeType: "image/png",
+    buffer: img,
+  });
   await t.waitForFunction(
     (sid) =>
       document.querySelector('select[aria-label="대신 등록할 학생"]')?.value ===
@@ -187,7 +189,15 @@ try {
     .waitFor();
   await click(s, "작품 쓰기");
   await s.getByText("이전 차시의 내 작품 1편").click();
+  await s.evaluate(() => {
+    window.badEvents = [];
+    for (const x of ["invalid", "submit"])
+      document
+        .querySelector("form.writer")
+        .addEventListener(x, () => window.badEvents.push(x), true);
+  });
   await click(s, "이 글로 시작하기");
+  assert.deepEqual(await s.evaluate(() => window.badEvents), []);
   assert.equal(await s.locator(".manuscript").inputValue(), body);
   await snap(s, "previous");
   await req(t, "savePoint");

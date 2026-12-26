@@ -1,4 +1,5 @@
 import "./style.css";
+import "./studio.css";
 export const metadata = {
   title: "엽쌤스쿨배 글쓰기 대회",
   description: "우리 반 모두가 작가이자 심사위원이 되는 시간",
@@ -15,9 +16,19 @@ export const metadata = {
     url: "https://writing-contest-ys.vercel.app/",
     title: "엽쌤스쿨배 글쓰기 대회",
     description: "우리 반 모두가 작가이자 심사위원이 되는 시간",
-    images: [{ url: "https://writing-contest-ys.vercel.app/og-image.jpg", width: 1200, height: 630, alt: "엽쌤스쿨배 글쓰기 대회" }],
+    images: [
+      {
+        url: "https://writing-contest-ys.vercel.app/og-image.jpg",
+        width: 1200,
+        height: 630,
+        alt: "엽쌤스쿨배 글쓰기 대회",
+      },
+    ],
   },
-  twitter: { card: "summary_large_image", images: ["https://writing-contest-ys.vercel.app/og-image.jpg"] },
+  twitter: {
+    card: "summary_large_image",
+    images: ["https://writing-contest-ys.vercel.app/og-image.jpg"],
+  },
 };
 export const viewport = {
   width: "device-width",

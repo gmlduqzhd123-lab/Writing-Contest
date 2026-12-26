@@ -828,6 +828,7 @@ export async function POST(req: NextRequest) {
     if (
       teacher &&
       [
+        ...(b.startNow === true ? ["create"] : []),
         "next",
         "finalRound",
         "archive",

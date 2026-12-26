@@ -1,3 +1,4 @@
+import { automateDialogs } from "./dialog.mjs";
 import { chromium, webkit } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
@@ -17,6 +18,7 @@ let code,
   errors = [],
   signed = false;
 for (const p of [s, t]) {
+  await automateDialogs(p, undefined);
   p.setDefaultTimeout(13000);
   p.on("pageerror", (e) => errors.push(e.message));
   p.on("dialog", (d) => d.accept());
@@ -65,6 +67,7 @@ try {
   await t.goto(base);
   await click(t, /별빛 연습반/);
   await click(t, "대회 만들기");
+  await click(t, "상세 설정");
   await click(t, "40분");
   await t.getByLabel("운영 방식").selectOption({ label: "감상 나눔" });
   await t.getByPlaceholder("예) 2027학년도 1학기").fill("연습 1학기");
@@ -94,6 +97,7 @@ try {
   await snap(s, "coach");
   const body = "작은 새가 왔다. 창문을 열어 주었다. 마지막 문장도 저장합니다.";
   await s.locator(".manuscript").fill(body);
+  await click(s, "메뉴");
   await click(s, "로그아웃");
   await btn(s, /학생 참가하기/).waitFor();
   assert.equal((await req(t, "read")).room.contests[0].works[0].body, body);
@@ -103,6 +107,9 @@ try {
   await click(s, "이어서 쓰기");
   assert.equal(await s.locator(".manuscript").inputValue(), body);
   await step(s, "작품 제출", "submit");
+  const works = () =>
+    t.locator(".manage5 button").filter({ hasText: /^작품/ }).first().click();
+  await works();
   await t.locator("summary").filter({ hasText: "종이 수업" }).first().click();
   await t.getByLabel("대신 등록할 학생").selectOption(room.roster[1].id);
   const file = async (color) => ({
@@ -128,7 +135,9 @@ try {
   await click(t, "편집 적용");
   await t.locator("canvas").waitFor({ state: "hidden" });
   await step(t, "촬영본 등록", "scan");
+  await click(t, "수업 현황");
   await step(t, "종이 작품 일괄 등록", "paper");
+  await works();
   const sheets = (await req(t, "read")).room.contests[0].works.filter(
     (w) => w.paper && !w.submitted,
   );
@@ -152,8 +161,10 @@ try {
   await click(t, "닫기");
   console.log("paper scan, crop, QR & print passed");
   await step(t, "제출작 모두 승인", "approve");
+  await click(t, "수업 현황");
   await step(t, "상호 심사 시작", "next");
   await step(t, "이전 단계", "back");
+  await works();
   const v = (await req(t, "read")).room.contests[0];
   const k = v.tasks[room.roster[0].id][1];
   let back = v.works.find((w) => w.id === k);
@@ -162,6 +173,7 @@ try {
     .nth(v.works.indexOf(back))
     .click();
   await t.locator("span.tag").filter({ hasText: "작성 중" }).first().waitFor();
+  await click(t, "수업 현황");
   await step(t, "상호 심사 시작", "next");
   await step(s, "대회 새로고침", "read");
   await s.locator(".coach summary").first().click();
@@ -204,11 +216,15 @@ try {
   }
   await t.setViewportSize({ width: 1024, height: 576 });
   const panel = t.locator(".audit");
-  await panel.locator(":scope > summary").click();
+  await t.locator(".manage5 button").filter({ hasText: /^심사/ }).click();
+  await panel.getByRole("button", { name: "첫 심사평 보기" }).click();
+  await t.keyboard.press("ArrowDown");
+  assert(await t.locator(".audit5:focus").count());
   await panel.scrollIntoViewIfNeeded();
   await snap(t, "audit");
   await click(t, /일반 평 [1-9]/);
   await step(t, /선택 승인/, "publishBatch");
+  await click(t, "수업 현황");
   await step(t, "피드백 공개 · 되돌아보기", "next");
   const end = (await req(t, "read")).room.contests[0];
   assert.equal(end.stage, 6);

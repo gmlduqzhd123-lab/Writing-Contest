@@ -1,3 +1,4 @@
+import { automateDialogs } from "./dialog.mjs";
 import { chromium, webkit } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
@@ -17,6 +18,7 @@ let code,
   errors = [],
   signed = false;
 for (const p of [s, t]) {
+  await automateDialogs(p, undefined);
   p.setDefaultTimeout(13000);
   p.on("pageerror", (e) => errors.push(e.message));
   p.on("dialog", (d) => d.accept());
@@ -78,7 +80,7 @@ try {
   );
   await click(t, "닫기");
   await click(t, "대회 만들기");
-  await t.getByText("학년군별 글쓰기 수업", { exact: false }).first().click();
+  await click(t, "8차시 프로그램");
   await click(t, /6차시 · 주장하는 글/);
   await t.getByText(/6차시를 적용/).waitFor();
   await click(t, "← 학급으로");
@@ -222,6 +224,16 @@ try {
   await second.close();
   await click(s, "← 작가실");
   await click(s, "우리 반 문학관");
+  await s.locator(".cover5").first().waitFor();
+  await snap(s, "shelf");
+  await s.locator(".cover5").first().click();
+  await s.locator(".reader5 article").waitFor();
+  await s.locator(".library5 .type5 summary").click();
+  await click(s, "밤 독서");
+  await s.locator(".paperTone5-2").waitFor();
+  await click(s, "미색 종이");
+  await click(s, "목록 보기");
+  await s.getByRole("button", { name: /이어서 읽기/ }).waitFor();
   await click(s, "전자책으로 읽기");
   await s.getByText(text, { exact: true }).waitFor();
   await snap(s, "museum");
